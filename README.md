@@ -32,8 +32,11 @@ Press Help in the toolbar for the keys.
 Whoever can use the page can use your databases, so the program only listens on this machine, and only answers a browser
 that has opened its link. The link changes at every start. To use it from elsewhere, tunnel the port with `ssh -L`.
 
-Servers are saved in `~/.config/fastpgclient/servers.json`, without passwords. Those come from `~/.pgpass` or a prompt,
-and stay in the memory of the Go program.
+Servers are saved in `~/.config/fastpgclient/servers.json`, without passwords. Those come from `~/.pgpass` or a prompt.
+Passwords you type are saved in the browser's localStorage, **unencrypted**: anyone who can read your browser profile, and
+any other program that serves a page on the same address and port, can read them. The browser keeps them per address and
+port, so use the same `-addr` to find them again. Removing a server, or leaving its password prompt blank, forgets its
+password. To keep passwords out of the browser, use `~/.pgpass`.
 
 ## Limits
 
@@ -57,6 +60,7 @@ and stay in the memory of the Go program.
 | `web/app.js` | servers, actions, toolbar and keys |
 | `web/tabs.js`, `web/browser.js` | the query tool, View Data, and the object browser's page |
 | `web/tree.js`, `web/grid.js`, `web/editor.js` | the widgets |
+| `web/passwords.js` | passwords saved in the browser |
 | `web/sql.js` | everything about SQL text, without the page |
 
 `legacy-blood/` holds the earlier desktop version, written in Blood.

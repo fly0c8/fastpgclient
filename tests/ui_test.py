@@ -321,11 +321,25 @@ def servers(c, config):
     assert "testpw" not in saved and "wrong" not in saved
     assert json.loads(saved) == {"light": False, "servers": [{"name": "Second", "host": "127.0.0.1", "port": int(PORT), "user": "postgres", "database": "postgres", "sslmode": "prefer"}]}
     c.p.get_by_role("button", name="Light").click()
+    # The password is saved in the browser, and handed to a program that has none.
+    stored = "() => Object.entries(localStorage)"
+    assert c.p.evaluate(stored) == [[f'password:["127.0.0.1",{PORT},"postgres"]', "testpw"]]
+    c.p.evaluate("""async () => {
+        const { servers } = await (await fetch('/api/state')).json();
+        const { id } = servers.find((s) => s.name === 'Second');
+        await fetch(`/api/servers/${id}/password`, { method: 'PUT', body: '""' });
+    }""")
+    c.p.reload()
+    c.node("Second", ".server").click()
+    expect(c.p.locator("#server")).to_be_empty()
+    c.node("Second", ".server").locator(".twist").click()
+    expect(c.p.locator("#server")).to_contain_text("PostgreSQL")
     c.menu(c.node("Second", ".server"), "Disconnect")
     expect(c.p.locator(".hint")).to_contain_text("Not connected")
     c.menu(c.node("Second", ".server"), "Remove Server...")
     c.dialog.get_by_role("button", name="Remove").click()
     expect(c.node("Second", ".server")).to_have_count(0)
+    assert c.p.evaluate(stored) == [[f'password:["127.0.0.1",{PORT},"postgres"]', "testpw"]]  # the first server shares it
 
 
 def main():

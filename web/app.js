@@ -2,6 +2,7 @@
 import { Browser } from "./browser.js";
 import { ask, h, menu, notice, onDrag } from "./dom.js";
 import { api, closeSession, request, whenLost } from "./link.js";
+import { forget, recall, remember } from "./passwords.js";
 import { KINDS, createTemplate, databaseOf, dropSql, faultText, isRelation, qualified, relationOf, script, showMs } from "./sql.js";
 import { DataTab, QueryTab } from "./tabs.js";
 import { Tree } from "./tree.js";
@@ -84,7 +85,11 @@ async function askPassword(server, why) {
   const ok = await ask({
     title: `Password for ${server.user}@${server.host}`, ok: "Connect",
     body: [h("p", { class: "failed", textContent: why }), input],
-    check: async () => { await api("PUT", `servers/${server.id}/password`, input.value); return ""; },
+    check: async () => {
+      await api("PUT", `servers/${server.id}/password`, input.value);
+      remember(server, input.value);
+      return "";
+    },
   });
   if (ok) load(server.node);
 }
@@ -120,7 +125,7 @@ async function editServer(server) {
   const p = server ?? { name: "New server", host: "localhost", port: 5432, user: "postgres", database: "postgres", sslmode: "prefer" };
   const f = {
     name: h("input", { value: p.name }), host: h("input", { value: p.host }), port: h("input", { value: p.port, inputMode: "numeric" }), user: h("input", { value: p.user }),
-    password: h("input", { type: "password", autocomplete: "off", placeholder: p.hasPassword ? "Unchanged" : "Kept in memory only" }),
+    password: h("input", { type: "password", autocomplete: "off", placeholder: p.hasPassword ? "Unchanged" : "Saved in this browser" }),
     database: h("input", { value: p.database }),
     sslmode: h("select", {}, ...["prefer", "disable", "require", "verify-full"].map((m) => h("option", { textContent: m, selected: m === p.sslmode }))),
   };
@@ -137,9 +142,14 @@ async function editServer(server) {
     },
   });
   if (!ok) return;
+  // A blank password means unchanged, so the saved one moves along to a new host, port or user.
+  const password = f.password.value || (server ? recall(server) : "");
+  if (password) remember(saved, password);
   if (server) {
     disconnect(server);
+    const old = { ...server };
     Object.assign(server, saved);
+    forget(old, [...servers.values()]);
     server.node.name = saved.name;
     tree.layout();
   } else {
@@ -154,6 +164,7 @@ async function removeServer(server) {
   if (!(await ask({ title: `Remove ${server.name}?`, ok: "Remove", danger: true, body: [h("p", { textContent: "This only forgets the connection. Nothing on the server changes. Its open tabs are closed, and unsaved SQL in them is lost." })] }))) return;
   disconnect(server);
   servers.delete(server.id);
+  forget(server, [...servers.values()]);
   tree.root.kids = tree.root.kids.filter((n) => n !== server.node);
   tree.selected = tree.root;
   tree.layout();
@@ -354,6 +365,11 @@ try {
   const state = await api("GET", "state");
   setTheme(state.light);
   state.servers.forEach(addServer);
+  // The program forgets passwords when it stops, so hand it the ones saved here.
+  await Promise.all(state.servers.filter((s) => !s.hasPassword && recall(s)).map(async (s) => {
+    await api("PUT", `servers/${s.id}/password`, recall(s));
+    s.hasPassword = true;
+  }));
   status("Ready");
   browse();
   drawTabs();
