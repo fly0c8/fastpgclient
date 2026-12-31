@@ -1,0 +1,1389 @@
+/// Application state and `update`. Nothing here does I/O: queries, files and the clipboard are
+/// queued in `out` and `ops`, and main.blood carries them out.
+namespace fastpgclient
+
+/// Worker slots: the browser, cancel requests, and one per open tab.
+pub const BROWSER_SLOT: u64 = 0
+pub const CANCEL_SLOT: u64 = 1
+pub const FIRST_TAB_SLOT: u64 = 2
+pub const SLOTS: u64 = 14
+
+pub struct Server {
+    profile: Profile
+    /// Kept in memory only.
+    password: str = ""
+    version: str = ""
+    /// Came from the command line; not saved.
+    temporary: bool = false
+    node: u64
+}
+
+@derive(Copy, Eq)
+pub enum TabKind { Query, Data }
+
+@derive(Copy, Eq)
+pub enum Pane { Output, Messages }
+
+pub struct CellEdit { row: u64, col: u64, text: str }
+
+/// What a View Data tab shows and how rows are identified.
+pub struct DataView {
+    /// Qualified, quoted name.
+    name: str
+    /// Primary key columns. Without them rows can't be told apart, so the grid is read-only.
+    keys: Vec<str> = []
+    /// Whether `keys` has been fetched. Rows are only fetched after that, ordered by key, so
+    /// they stay put when one is edited.
+    known: bool = false
+    limit: u64 = 100
+    filter: str = ""
+    sort: str = ""
+    desc: bool = false
+    edit: Option<CellEdit> = .None
+    /// Values of the row being added; `.None` cells use the column's default.
+    draft: Option<Vec<Option<str>>> = .None
+    updatable: bool = false
+}
+
+pub struct Tab {
+    id: u64
+    kind: TabKind
+    title: str
+    server: u64
+    database: str
+    slot: u64
+    ed: Editor = Editor {}
+    tables: Vec<Table> = []
+    shown: u64 = 0
+    grid: Grid = Grid {}
+    pane: Pane = .Output
+    messages: str = ""
+    failed: bool = false
+    /// Request being waited for, or 0.
+    busy: u64 = 0
+    began_ns: u64 = 0
+    elapsed_ns: u64 = 0
+    pid: u32 = 0
+    in_tx: bool = false
+    /// Where in the document the running SQL starts.
+    base: u64 = 0
+    /// Characters put in front of the document's SQL (`EXPLAIN `).
+    prefix: u64 = 0
+    data: Option<DataView> = .None
+    path: str = ""
+    /// Share of the height the editor gets.
+    split: f32 = 0.45
+}
+
+pub struct Form {
+    /// Server being edited, or `.None` for a new one.
+    server: Option<u64> = .None
+    profile: Profile = Profile {}
+    port: str = "5432"
+    password: str = ""
+    error: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum FileUse { Open, Save, Export }
+
+pub enum Dialog {
+    None
+    Server
+    Password { server: u64, why: str }
+    /// Run `sql` for tree node `node`, then reload node `refresh`.
+    Confirm { title: str, sql: str, cascade: bool, node: u64, refresh: u64 }
+    DeleteRow { sql: str }
+    RemoveServer { server: u64 }
+    CloseTab { tab: u64 }
+    Quit
+    File { use: FileUse }
+    Notice { title: str, text: str }
+    About
+}
+
+pub enum What {
+    Load { node: u64 }
+    Details { node: u64 }
+    Change { refresh: u64 }
+}
+
+pub struct Ask { id: u64, what: What }
+
+@derive(Copy, Eq)
+pub enum Detail { Properties, Statistics, Dependencies, Sql }
+
+pub enum Op {
+    Copy { text: str }
+    /// Read the clipboard and send `Pasted`.
+    Paste
+    Open { path: str }
+    Save { path: str, bytes: Vec<u8>, tab: u64, rev: u64 }
+    StoreServers
+}
+
+@derive(Copy, Eq)
+pub enum Action {
+    Refresh, QueryTool, View100, ViewAll, Count, Create, Drop, DropCascade, Truncate
+    Maintain, Reindex, RefreshView, SelectScript, InsertScript, UpdateScript, CopyName
+    AddServer, EditServer, RemoveServer, Disconnect
+}
+
+/// Where the keyboard should go after this update.
+@derive(Copy, Eq)
+pub enum Focus { None, Tree, Editor, Grid, Cell, Dialog }
+
+pub struct Menu { x: f32, y: f32, node: u64 }
+
+/// Is anything waiting for the database?
+pub fn App.waiting(s: App) -> bool {
+    for t in s.tabs { if t.busy != 0 { return true } }
+    false
+}
+
+pub struct App {
+    servers: Vec<Server> = []
+    tree: Tree
+    tree_top: u64 = 0
+    selected: u64 = 0
+    detail: Detail = .Properties
+    details: Vec<Table> = []
+    details_for: u64 = 0
+    details_busy: bool = false
+    details_error: str = ""
+    detail_grid: Grid = Grid {}
+    ddl: Editor = Editor {}
+    tabs: Vec<Tab> = []
+    /// 0 is the object browser, otherwise a tab id.
+    active: u64 = 0
+    dialog: Dialog = .None
+    form: Form = Form {}
+    input: str = ""
+    menu: Option<Menu> = .None
+    status: str = "Ready"
+    light: bool = true
+    tree_w: f32 = 300.0
+    detail_split: f32 = 0.5
+    asks: Vec<Ask> = []
+    next_id: u64 = 1
+    now_ns: u64 = 0
+    wheel: f32 = 0.0
+    out: Vec<(u64, Request)> = []
+    ops: Vec<Op> = []
+    focus: Focus = .None
+    /// The left button is down after a press in the editor or grid, so moves extend the selection.
+    dragging: bool = false
+    /// The grid column being resized.
+    sizing: Option<u64> = .None
+    quit: bool = false
+}
+
+pub fn App.new() -> App { App { tree: Tree.new() } }
+
+// ---- messages -------------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum EdOp {
+    Type { text: str }
+    Newline
+    Backspace { word: bool }
+    Delete { word: bool }
+    Tab { back: bool }
+    Move { to: Motion, extend: bool }
+    Press { line: u64, col: u64, extend: bool, clicks: u32 }
+    Drag { line: u64, col: u64 }
+    Wheel { dy: f32, dx: f32 }
+    Top { line: u64 }
+    Undo
+    Redo
+    Copy
+    Cut
+    Paste
+    SelectAll
+    Comment
+}
+
+@derive(Copy, Eq)
+pub enum GridOp {
+    Press { row: u64, col: u64, extend: bool, clicks: u32 }
+    Drag { row: u64, col: u64 }
+    Move { rows: i64, cols: i64, extend: bool }
+    Wheel { dy: f32, dx: f32 }
+    Top { row: u64 }
+    Left { x: u64 }
+    Header { col: u64 }
+    /// Take hold of a column's right edge, then move it to character `x`.
+    Grab { col: u64 }
+    Size { x: u64 }
+    Copy
+    SelectAll
+    Edit
+}
+
+@derive(Eq)
+pub enum FormField { Name { v: str }, Host { v: str }, Port { v: str }, User { v: str }, Password { v: str }, Database { v: str }, Ssl { v: str } }
+
+@derive(Eq)
+pub enum Msg {
+    Wake
+    Tick
+    // Browser
+    TreePress { row: u64, twisty: bool, clicks: u32 }
+    TreeMenu { row: u64, x: f32, y: f32 }
+    TreeKey { by: i64 }
+    TreeOpen { open: bool }
+    TreeWheel { dy: f32, rows: u64 }
+    TreeTop { row: u64, rows: u64 }
+    TreeWidth { w: f32 }
+    ShowDetail { detail: Detail }
+    DetailSplit { at: f32 }
+    Act { action: Action }
+    CloseMenu
+    // Tabs
+    Show { tab: u64 }
+    CloseTab { tab: u64 }
+    Ed { op: EdOp, rows: u64, cols: u64 }
+    Grid { op: GridOp, rows: u64, cols: u64 }
+    Split { at: f32 }
+    ShowPane { pane: Pane }
+    Release
+    ShowResult { index: u64 }
+    Run
+    Explain { analyze: bool }
+    Stop
+    AskFile { use: FileUse }
+    // Data tabs
+    Filter { v: str }
+    Limit { n: u64 }
+    Reload
+    CellText { v: str }
+    CellCommit
+    CellCancel
+    AddRow
+    SaveRow
+    DropRow
+    AskDeleteRow
+    // Dialogs
+    Form { field: FormField }
+    Input { v: str }
+    Accept
+    Dismiss
+    Theme
+    About
+    Quit
+    // Answers to `Op`s
+    Pasted { text: str }
+    Opened { path: str, text: str }
+    Saved { path: str, tab: u64, rev: u64 }
+    Failed { text: str }
+}
+
+// ---- helpers --------------------------------------------------------------------------------
+
+/// Unsaved SQL or an open transaction.
+pub fn Tab.would_lose_work(t: Tab) -> bool {
+    t.in_tx || t.kind is .Query && t.ed.rev != t.ed.saved_rev && !t.ed.text.trim().is_empty()
+}
+
+pub fn App.tab_ix(s: App, id: u64) -> Option<u64> {
+    for i in 0..s.tabs.len() { if s.tabs[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn App.active_ix(s: App) -> Option<u64> { if s.active == 0 { .None } else { s.tab_ix(s.active) } }
+
+fn App.take_id(mut s: App) -> u64 { let id = s.next_id; s.next_id += 1; id }
+
+pub fn App.target(s: App, server: u64, database: str) -> Target {
+    let p = s.servers[server].profile
+    Target {
+        host: p.host.clone()
+        port: p.port.to_u16()
+        user: p.user.clone()
+        password: s.servers[server].password.clone()
+        database: if database.is_empty() { p.database.clone() } else { database.clone() }
+        sslmode: sslmode_of(p.sslmode)
+    }
+}
+
+/// The database a node lives in; `""` for server-wide objects.
+fn App.database_of(s: App, node: u64) -> str { s.tree.name_up(node, .Database) }
+
+fn App.send(mut s: App, slot: u64, tab: u64, target: Target, move sql: str) -> u64 {
+    let id = s.take_id()
+    s.out.push((slot, Request { tab, id, job: .Run { target: target.clone(), sql: move sql } }))
+    id
+}
+
+fn App.ask(mut s: App, move what: What, database: str, server: u64, move sql: str) {
+    let t = s.target(server, database)
+    let id = s.send(BROWSER_SLOT, 0, t, move sql)
+    s.asks.push(Ask { id, what: move what })
+}
+
+fn App.notice(mut s: App, title: str, text: str) { s.dialog = .Notice { title: title.clone(), text: text.clone() } }
+
+/// `schema.name`, or just the name for objects outside schemas.
+pub fn App.qualified(s: App, node: u64) -> str {
+    let n = s.tree.nodes[node]
+    match n.kind {
+        .Table | .View | .MatView | .Sequence | .Function | .Type | .Index =>
+            "${ident(s.tree.name_up(node, .Schema))}.${ident(n.name)}"
+        _ => ident(n.name)
+    }
+}
+
+pub fn drop_sql(s: App, node: u64, cascade: bool) -> str {
+    let n = s.tree.nodes[node]
+    let tail = if cascade { " CASCADE;" } else { ";" }
+    let rel = if s.tree.relation(node) is .Some(r) { s.qualified(r) } else { "" }
+    match n.kind {
+        .Column | .Constraint => "ALTER TABLE $rel DROP ${n.kind.noun()} ${ident(n.name)}$tail"
+        .Trigger => "DROP TRIGGER ${ident(n.name)} ON $rel$tail"
+        .Function => "DROP ROUTINE ${s.qualified(node)}${n.detail}$tail"
+        _ => "DROP ${n.kind.noun()} ${s.qualified(node)}$tail"
+    }
+}
+
+/// What the context menu and toolbar offer for a node, in groups.
+pub fn App.actions(s: App, node: u64) -> Vec<Action> {
+    let n = s.tree.nodes[node]
+    if node == 0 { return [.AddServer] }
+    if n.folder { return if n.kind is .Server { [.AddServer] } else { [.Refresh, .Create, .QueryTool] } }
+    match n.kind {
+        .Server => [.Refresh, .QueryTool, .EditServer, .Disconnect, .RemoveServer]
+        .Table => [.View100, .ViewAll, .Count, .SelectScript, .InsertScript, .UpdateScript, .Maintain, .Reindex, .Truncate, .Refresh, .QueryTool, .CopyName, .Drop, .DropCascade]
+        .View => [.View100, .ViewAll, .Count, .SelectScript, .Refresh, .QueryTool, .CopyName, .Drop, .DropCascade]
+        .MatView => [.View100, .ViewAll, .Count, .SelectScript, .RefreshView, .Maintain, .Refresh, .QueryTool, .CopyName, .Drop, .DropCascade]
+        .Database => [.Refresh, .QueryTool, .Create, .Maintain, .CopyName, .Drop]
+        .Index => [.Reindex, .Refresh, .QueryTool, .CopyName, .Drop, .DropCascade]
+        .Column => if s.tree.up(node, .Table) is .Some(_) { [.Refresh, .QueryTool, .CopyName, .Drop, .DropCascade] } else { [.Refresh, .QueryTool, .CopyName] }
+        .Role | .Tablespace => [.Refresh, .QueryTool, .CopyName, .Drop]
+        _ => [.Refresh, .QueryTool, .CopyName, .Drop, .DropCascade]
+    }
+}
+
+pub fn Action.label(a: Action) -> str {
+    match a {
+        .Refresh => "Refresh"
+        .QueryTool => "Query Tool"
+        .View100 => "View First 100 Rows"
+        .ViewAll => "View All Rows"
+        .Count => "Count Rows"
+        .Create => "New Object..."
+        .Drop => "Delete/Drop..."
+        .DropCascade => "Drop Cascaded..."
+        .Truncate => "Truncate..."
+        .Maintain => "Vacuum & Analyze"
+        .Reindex => "Reindex"
+        .RefreshView => "Refresh Data"
+        .SelectScript => "SELECT Script"
+        .InsertScript => "INSERT Script"
+        .UpdateScript => "UPDATE Script"
+        .CopyName => "Copy Name"
+        .AddServer => "Add Server..."
+        .EditServer => "Edit Server..."
+        .RemoveServer => "Remove Server..."
+        .Disconnect => "Disconnect"
+    }
+}
+
+// ---- browser --------------------------------------------------------------------------------
+
+pub fn App.add_server(mut s: App, move profile: Profile, password: str) -> u64 {
+    let ix = s.servers.len()
+    let node = s.tree.add(0, Node { kind: .Server, name: profile.name.clone(), oid: "0", server: ix })
+    s.servers.push(Server { profile: move profile, password: password.clone(), node })
+    s.tree.layout()
+    ix
+}
+
+fn App.load(mut s: App, node: u64) {
+    if s.tree.nodes[node].folder || s.tree.nodes[node].load is .Busy { return }
+    let sql = load_sql(s.tree.nodes[node].kind, s.tree.nodes[node].oid)
+    if sql.is_empty() { return }
+    s.tree.nodes[node].load = .Busy
+    s.status = "Loading ${s.tree.nodes[node].name}..."
+    let db = s.database_of(node)
+    let server = s.tree.nodes[node].server
+    s.ask(.Load { node }, db, server, move sql)
+}
+
+pub fn App.connect(mut s: App, node: u64) { s.selected = node; s.load(node) }
+
+/// Opens a query tab holding a file's text.
+pub fn App.open_file(mut s: App, node: u64, path: str, text: str) {
+    s.query_tab(node, base_name(path), text, false)
+    if s.active_ix() is .Some(ix) { s.tabs[ix].path = path.clone() }
+}
+
+fn App.connected(s: App, node: u64) -> bool {
+    node != 0 && !s.servers[s.tree.nodes[node].server].version.is_empty()
+}
+
+/// Asks for the selected node's panes. One request at a time: clicking quickly through the tree
+/// only fetches where the selection ends up.
+fn App.fetch_details(mut s: App) {
+    let node = s.selected
+    if s.details_busy || s.details_for == node { return }
+    s.details_for = node
+    s.details = []
+    s.details_error = ""
+    s.detail_grid = Grid {}
+    s.ddl = Editor {}
+    if node == 0 || s.tree.nodes[node].folder || !s.connected(node) { return }
+    let kind = s.tree.nodes[node].kind
+    let sql = details_sql(kind, s.tree.nodes[node].oid)
+    // A database describes itself without a session of its own.
+    let db = if kind is .Database { "" } else { s.database_of(node) }
+    let server = s.tree.nodes[node].server
+    s.details_busy = true
+    s.ask(.Details { node }, db, server, move sql)
+}
+
+fn App.select_node(mut s: App, node: u64) {
+    s.selected = node
+    s.active = 0
+    s.fetch_details()
+}
+
+fn App.toggle(mut s: App, node: u64, open: bool) {
+    if open && !s.tree.nodes[node].folder && s.tree.nodes[node].load is .No {
+        s.load(node)
+        return
+    }
+    s.tree.nodes[node].open = open
+    s.tree.layout()
+}
+
+/// Reloads the object that owns `node`'s branch.
+fn App.refresh(mut s: App, node: u64) {
+    let at = node
+    while at != 0 && (s.tree.nodes[at].folder || s.tree.nodes[at].kind.folders().is_empty()) { at = s.tree.nodes[at].parent }
+    if at == 0 { return }
+    if s.selected != at && s.tree.nodes[at].load is .Done && at != node { s.selected = at }
+    s.details_for = 0
+    s.load(at)
+    s.fetch_details()
+}
+
+fn App.selected_row(s: App) -> u64 {
+    for i in 0..s.tree.rows.len() { if s.tree.rows[i].0 == s.selected { return i } }
+    0
+}
+
+// ---- tabs -----------------------------------------------------------------------------------
+
+fn App.free_slot(s: App) -> Option<u64> {
+    for slot in FIRST_TAB_SLOT..SLOTS {
+        let used = false
+        for t in s.tabs { if t.slot == slot { used = true } }
+        if !used { return .Some(slot) }
+    }
+    .None
+}
+
+fn App.open_tab(mut s: App, kind: TabKind, title: str, server: u64, database: str, text: str) -> Option<u64> {
+    let .Some(slot) = s.free_slot() else {
+        s.notice("Too many tabs", "Each tab has its own connection, and all ${SLOTS - FIRST_TAB_SLOT} are in use. Close a tab first.")
+        return .None
+    }
+    let id = s.take_id()
+    let db = if database.is_empty() { s.servers[server].profile.database.clone() } else { database.clone() }
+    let ed = Editor.new(text)
+    ed.move_by(.DocEnd, false, 1)
+    s.tabs.push(Tab { id, kind, title: title.clone(), server, database: move db, slot, ed: move ed })
+    s.active = id
+    s.focus = if kind is .Query { .Editor } else { .Grid }
+    .Some(s.tabs.len() - 1)
+}
+
+fn App.query_tab(mut s: App, node: u64, title: str, text: str, run: bool) {
+    if node == 0 { s.notice("No server selected", "Select a server or database in the object browser first."); return }
+    let db = s.database_of(node)
+    let server = s.tree.nodes[node].server
+    if s.open_tab(.Query, title, server, db, text) is .Some(_) && run { s.run(0) }
+}
+
+fn App.start(mut s: App, ix: u64, move sql: str) {
+    let t = s.target(s.tabs[ix].server, s.tabs[ix].database)
+    let (slot, tab) = (s.tabs[ix].slot, s.tabs[ix].id)
+    let id = s.send(slot, tab, t, move sql)
+    s.tabs[ix].busy = id
+    s.tabs[ix].pid = 0
+    s.tabs[ix].began_ns = s.now_ns
+    s.tabs[ix].failed = false
+}
+
+/// Executes the selection or the whole document. `explain`: 0 no, 1 EXPLAIN, 2 with ANALYZE.
+fn App.run(mut s: App, explain: u64) {
+    let .Some(ix) = s.active_ix() else { return }
+    if s.tabs[ix].busy != 0 { return }
+    if s.tabs[ix].kind is .Data { s.reload(ix, ""); return }
+    let (sql, base) = s.tabs[ix].ed.to_run()
+    if sql.trim().is_empty() { s.status = "Nothing to execute"; return }
+    let prefix = if explain == 0 { "" } else if explain == 1 { "EXPLAIN " } else { "EXPLAIN (ANALYZE, BUFFERS) " }
+    s.tabs[ix].base = base
+    s.tabs[ix].prefix = prefix.len()
+    s.tabs[ix].ed.error_at = .None
+    let full = prefix.clone()
+    full.push(sql)
+    s.start(ix, move full)
+    s.status = "Running..."
+}
+
+/// The SELECT behind a View Data tab; the first time, the query for its primary key.
+pub fn data_sql(d: DataView) -> str {
+    if !d.known {
+        return "SELECT a.attname FROM pg_catalog.pg_index i CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(n, pos) JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.n WHERE i.indrelid = ${literal(d.name)}::regclass AND i.indisprimary ORDER BY k.pos"
+    }
+    let s = "SELECT * FROM ${d.name}"
+    if !d.filter.trim().is_empty() { s.push("\nWHERE (${d.filter}\n)") }
+    if !d.sort.is_empty() {
+        s.push("\nORDER BY ${ident(d.sort)}")
+        if d.desc { s.push(" DESC") }
+    } else if !d.keys.is_empty() {
+        s.push("\nORDER BY ")
+        for i in 0..d.keys.len() { if i > 0 { s.push(", ") }; s.push(ident(d.keys[i])) }
+    }
+    if d.limit > 0 { s.push("\nLIMIT ${d.limit}") }
+    s
+}
+
+/// Reloads a data tab, running `change` first in the same transaction.
+fn App.reload(mut s: App, ix: u64, change: str) {
+    if s.tabs[ix].busy != 0 { return }
+    let .Some(d) = s.tabs[ix].data else { return }
+    let sql = change.clone()
+    sql.push(data_sql(d))
+    s.start(ix, move sql)
+    s.status = "Loading data..."
+}
+
+fn App.open_data(mut s: App, node: u64, limit: u64) {
+    let .Some(rel) = s.tree.relation(node) else { return }
+    let name = s.qualified(rel)
+    let title = s.tree.nodes[rel].name.clone()
+    let updatable = s.tree.nodes[rel].kind is .Table
+    let server = s.tree.nodes[rel].server
+    let db = s.database_of(rel)
+    if s.open_tab(.Data, title, server, db, "") is .Some(ix) {
+        s.tabs[ix].data = .Some(DataView { name: move name, limit, updatable })
+        s.reload(ix, "")
+    }
+}
+
+fn App.close_tab(mut s: App, id: u64) {
+    let .Some(ix) = s.tab_ix(id) else { return }
+    if s.tabs[ix].busy != 0 { s.cancel(ix) }
+    let slot = s.tabs[ix].slot
+    s.out.push((slot, Request { tab: id, id: 0, job: .Close }))
+    try { let _ = s.tabs.remove(ix)? } catch { std.NotFound {} => {} }
+    if s.active == id {
+        s.active = if s.tabs.is_empty() { 0 } else { s.tabs[std.num.min(ix, s.tabs.len() - 1)].id }
+    }
+}
+
+fn App.cancel(mut s: App, ix: u64) {
+    let pid = s.tabs[ix].pid
+    if pid == 0 { return }
+    let target = s.target(s.tabs[ix].server, s.tabs[ix].database)
+    s.out.push((CANCEL_SLOT, Request { tab: s.tabs[ix].id, id: 0, job: .Cancel { target: move target, pid } }))
+    s.status = "Cancelling..."
+}
+
+// ---- row editing ----------------------------------------------------------------------------
+
+/// What typing `text` into a cell means: empty is NULL and `''` is the empty string, as in
+/// pgAdmin 3.
+fn typed_value(text: str) -> str {
+    if text.is_empty() { return "NULL" }
+    if text == "''" { return "''" }
+    literal(text)
+}
+
+/// `WHERE` for one displayed row, or `.None` when the grid lacks a key column.
+pub fn row_filter(d: DataView, t: Table, row: u64) -> Option<str> {
+    if d.keys.is_empty() || row >= t.rows { return .None }
+    let out = ""
+    for k in d.keys {
+        let found = false
+        for c in 0..t.cols.len() {
+            if t.cols[c].name == k {
+                if !out.is_empty() { out.push(" AND ") }
+                out.push("${ident(k)} = ${literal(t.text(row, c))}")
+                found = true
+                break
+            }
+        }
+        if !found { return .None }
+    }
+    .Some(out)
+}
+
+pub fn insert_sql(d: DataView, t: Table, draft: [Option<str>]) -> str {
+    let names = ""
+    let values = ""
+    for c in 0..draft.len() {
+        if draft[c] is .Some(v) {
+            if !names.is_empty() { names.push(", "); values.push(", ") }
+            names.push(ident(t.cols[c].name))
+            values.push(typed_value(v))
+        }
+    }
+    if names.is_empty() { return "INSERT INTO ${d.name} DEFAULT VALUES" }
+    "INSERT INTO ${d.name} ($names) VALUES ($values)"
+}
+
+/// Wraps a change so that touching anything but exactly one row fails and rolls back.
+pub fn exactly_one(change: str) -> str {
+    "WITH changed AS ($change RETURNING 1) SELECT 1 / (CASE WHEN count(*) = 1 THEN 1 ELSE 0 END) FROM changed;\n"
+}
+
+fn App.begin_edit(mut s: App, ix: u64) {
+    let .Some(d) = s.tabs[ix].data else { return }
+    let (row, col) = (s.tabs[ix].grid.row, s.tabs[ix].grid.col)
+    if s.tabs[ix].tables.is_empty() || col >= s.tabs[ix].tables[0].cols.len() { return }
+    let rows = s.tabs[ix].tables[0].rows
+    let text = if row == rows && d.draft is .Some(v) {
+        if v[col] is .Some(x) { x.clone() } else { "" }
+    } else {
+        if row >= rows { return }
+        if !d.updatable || d.keys.is_empty() {
+            s.status = if d.updatable { "Read-only: this table has no primary key" } else { "Read-only: not a table" }
+            return
+        }
+        if s.tabs[ix].tables[0].is_null(row, col) { "" } else {
+            let x = s.tabs[ix].tables[0].text(row, col)
+            if x.is_empty() { "''" } else { x }
+        }
+    }
+    s.set_edit(ix, .Some(CellEdit { row, col, text: move text }))
+    s.dragging = false
+    s.focus = .Cell
+}
+
+fn App.set_edit(mut s: App, ix: u64, move edit: Option<CellEdit>) {
+    let taken = std.mem.replace(mut s.tabs[ix].data, .None)
+    if move taken is .Some(d) {
+        d.edit = move edit
+        s.tabs[ix].data = .Some(move d)
+    }
+}
+
+fn App.commit_edit(mut s: App, ix: u64) {
+    // Keep the editor open rather than drop what was typed.
+    if s.tabs[ix].busy != 0 { s.status = "Still loading; try again in a moment"; return }
+    let taken = std.mem.replace(mut s.tabs[ix].data, .None)
+    let .Some(d) = move taken else { return }
+    let edit = std.mem.replace(mut d.edit, .None)
+    let change = ""
+    if move edit is .Some(e) && !s.tabs[ix].tables.is_empty() {
+        let t = s.tabs[ix].tables[0]
+        if e.row == t.rows {
+            let draft = std.mem.replace(mut d.draft, .None)
+            if move draft is .Some(cells) {
+                cells[e.col] = if e.text.is_empty() { .None } else { .Some(e.text.clone()) }
+                d.draft = .Some(move cells)
+            }
+        } else {
+            let same = if t.is_null(e.row, e.col) { e.text.is_empty() } else {
+                let old = t.text(e.row, e.col)
+                e.text == old && !old.is_empty() || old.is_empty() && e.text == "''"
+            }
+            if !same && row_filter(d, t, e.row) is .Some(w) {
+                change = exactly_one("UPDATE ${d.name} SET ${ident(t.cols[e.col].name)} = ${typed_value(e.text)} WHERE $w")
+            }
+        }
+    }
+    s.tabs[ix].data = .Some(move d)
+    if !change.is_empty() { s.reload(ix, change) }
+}
+
+fn App.set_draft(mut s: App, ix: u64, move draft: Option<Vec<Option<str>>>) {
+    let taken = std.mem.replace(mut s.tabs[ix].data, .None)
+    if move taken is .Some(d) {
+        d.draft = move draft
+        d.edit = .None
+        s.tabs[ix].data = .Some(move d)
+    }
+}
+
+// ---- update ---------------------------------------------------------------------------------
+
+pub fn update(mut s: App, move msg: Msg) {
+    match move msg {
+        .Wake | .Tick => {}
+        .TreePress { row, twisty, clicks } => {
+            s.menu = .None
+            if row >= s.tree.rows.len() { return }
+            let node = s.tree.rows[row].0
+            let open = s.tree.nodes[node].open
+            if twisty { s.toggle(node, !open); return }
+            s.select_node(node)
+            if clicks == 2 {
+                if s.tree.nodes[node].kind is .Table | .View | .MatView && !s.tree.nodes[node].folder { s.open_data(node, 100) }
+                else { s.toggle(node, !open) }
+            }
+        }
+        .TreeMenu { row, x, y } => {
+            if row >= s.tree.rows.len() { return }
+            let node = s.tree.rows[row].0
+            s.select_node(node)
+            s.menu = .Some(Menu { x, y, node })
+        }
+        .TreeKey { by } => {
+            let row = shift(s.selected_row(), by, s.tree.rows.len())
+            let node = s.tree.rows[row].0
+            s.select_node(node)
+            if row < s.tree_top { s.tree_top = row }
+            if row > s.tree_top + 20 { s.tree_top = row - 20 }
+        }
+        .TreeOpen { open } => {
+            let node = s.selected
+            if open || s.tree.nodes[node].open && s.tree.nodes[node].has_kids() { s.toggle(node, open) }
+            else if node != 0 { let p = s.tree.nodes[node].parent; s.select_node(p) }
+        }
+        .TreeWheel { dy, rows } => {
+            let by = s.wheel_steps(dy)
+            s.tree_top = shift(s.tree_top, by, s.tree.rows.len().saturating_sub(rows) + 1)
+        }
+        .TreeTop { row, rows } => s.tree_top = std.num.min(row, s.tree.rows.len().saturating_sub(rows))
+        .TreeWidth { w } => s.tree_w = std.num.clamp(w, 160.0, 700.0)
+        .ShowDetail { detail } => {
+            s.detail = detail
+            if s.details.len() > 2 { s.detail_grid = Grid.fit(s.details[2]) }
+        }
+        .DetailSplit { at } => s.detail_split = std.num.clamp(at, 0.15, 0.85)
+        .Act { action } => { s.menu = .None; s.act(action) }
+        .CloseMenu => s.menu = .None
+        .Show { tab } => { s.active = tab; s.focus_page() }
+        .CloseTab { tab } => {
+            if s.tab_ix(tab) is .Some(ix) {
+                if s.tabs[ix].would_lose_work() { s.dialog = .CloseTab { tab } } else { s.close_tab(tab) }
+            }
+        }
+        .Ed { op, rows, cols } => s.edit_text(move op, rows, cols)
+        .Grid { op, rows, cols } => s.grid_op(op, rows, cols)
+        .Split { at } => if s.active_ix() is .Some(ix) { s.tabs[ix].split = std.num.clamp(at, 0.1, 0.9) }
+        .ShowPane { pane } => if s.active_ix() is .Some(ix) { s.tabs[ix].pane = pane }
+        .ShowResult { index } => if s.active_ix() is .Some(ix) {
+            if index < s.tabs[ix].tables.len() {
+                s.tabs[ix].shown = index
+                s.tabs[ix].pane = .Output
+                s.tabs[ix].grid = Grid.fit(s.tabs[ix].tables[index])
+            }
+        }
+        .Release => { s.dragging = false; s.sizing = .None }
+        .Run => s.run(0)
+        .Explain { analyze } => s.run(if analyze { 2 } else { 1 })
+        .Stop => if s.active_ix() is .Some(ix) { s.cancel(ix) }
+        .AskFile { use } => if s.active_ix() is .Some(ix) {
+            let home = s.tabs[ix].path.clone()
+            s.input = if use is .Export { "${s.tabs[ix].title.replace("/", "_")}.csv" } else if home.is_empty() { "query.sql" } else { home }
+            s.dialog = .File { use }
+            s.focus = .Dialog
+        }
+        .Filter { v } => if s.active_ix() is .Some(ix) { s.with_data(ix) { mut d => d.filter = v.clone() } }
+        .Limit { n } => if s.active_ix() is .Some(ix) { s.with_data(ix) { mut d => d.limit = n }; s.reload(ix, "") }
+        .Reload => if s.active_ix() is .Some(ix) { s.reload(ix, "") }
+        .CellText { v } => if s.active_ix() is .Some(ix) {
+            if s.tabs[ix].data is .Some(d) && d.edit is .Some(e) {
+                let (row, col) = (e.row, e.col)
+                s.set_edit(ix, .Some(CellEdit { row, col, text: move v }))
+            }
+        }
+        .CellCommit => if s.active_ix() is .Some(ix) { s.commit_edit(ix); s.focus = .Grid }
+        .CellCancel => if s.active_ix() is .Some(ix) { s.set_edit(ix, .None); s.focus = .Grid }
+        .AddRow => if s.active_ix() is .Some(ix) {
+            if s.tabs[ix].tables.is_empty() { return }
+            let n = s.tabs[ix].tables[0].cols.len()
+            let blank: Vec<Option<str>> = []
+            for _ in 0..n { blank.push(.None) }
+            s.set_draft(ix, .Some(move blank))
+            let last = s.tabs[ix].tables[0].rows
+            s.tabs[ix].grid.select(last, 0, false)
+            s.tabs[ix].grid.top = last
+            s.status = "New row: double-click cells to fill them in, then Save Row"
+        }
+        .SaveRow => if s.active_ix() is .Some(ix) {
+            s.commit_edit(ix)
+            let sql = ""
+            if s.tabs[ix].data is .Some(d) && d.draft is .Some(cells) {
+                sql = insert_sql(d, s.tabs[ix].tables[0], cells)
+                sql.push(";\n")
+            }
+            if !sql.is_empty() { s.reload(ix, sql) }
+        }
+        .DropRow => if s.active_ix() is .Some(ix) { s.set_draft(ix, .None) }
+        .AskDeleteRow => if s.active_ix() is .Some(ix) {
+            let sql = ""
+            if s.tabs[ix].data is .Some(d) && d.updatable && !s.tabs[ix].tables.is_empty() {
+                if row_filter(d, s.tabs[ix].tables[0], s.tabs[ix].grid.row) is .Some(w) { sql = "DELETE FROM ${d.name} WHERE $w" }
+            }
+            if sql.is_empty() { s.status = "Select a row of a table that has a primary key" } else { s.dialog = .DeleteRow { sql: move sql } }
+        }
+        .Form { field } => {
+            s.form.error = ""
+            match move field {
+                .Name { v } => s.form.profile.name = move v
+                .Host { v } => s.form.profile.host = move v
+                .Port { v } => s.form.port = move v
+                .User { v } => s.form.profile.user = move v
+                .Password { v } => s.form.password = move v
+                .Database { v } => s.form.profile.database = move v
+                .Ssl { v } => s.form.profile.sslmode = move v
+            }
+        }
+        .Input { v } => s.input = move v
+        .Accept => { s.focus_page(); s.accept() }
+        .Dismiss => {
+            s.menu = .None
+            s.dialog = .None
+            s.form.password = ""
+            s.focus_page()
+        }
+        .Theme => { s.light = !s.light; s.ops.push(.StoreServers) }
+        .About => s.dialog = .About
+        .Quit => {
+            let risky = false
+            for t in s.tabs { if t.would_lose_work() { risky = true } }
+            if risky { s.dialog = .Quit } else { s.quit = true }
+        }
+        .Pasted { text } => if s.active_ix() is .Some(ix) {
+            if s.tabs[ix].kind is .Query { s.tabs[ix].ed.insert(text); s.focus = .Editor }
+        }
+        .Opened { path, text } => if s.active_ix() is .Some(ix) {
+            s.tabs[ix].ed = Editor.new(text)
+            s.tabs[ix].title = base_name(path)
+            s.tabs[ix].path = move path
+            s.status = "Opened ${s.tabs[ix].path}"
+        }
+        .Saved { path, tab, rev } => {
+            s.status = "Saved $path"
+            if rev > 0 && s.tab_ix(tab) is .Some(ix) {
+                s.tabs[ix].ed.saved_rev = rev
+                s.tabs[ix].title = base_name(path)
+                s.tabs[ix].path = move path
+            }
+        }
+        .Failed { text } => s.notice("That did not work", text)
+    }
+}
+
+fn base_name(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..].clone()
+}
+
+fn App.with_data(mut s: App, ix: u64, f: |mut DataView| -> ()) {
+    let taken = std.mem.replace(mut s.tabs[ix].data, .None)
+    if move taken is .Some(d) {
+        f(mut d)
+        s.tabs[ix].data = .Some(move d)
+    }
+}
+
+/// Whole rows to scroll for `dy` points, carrying the remainder over.
+fn App.wheel_steps(mut s: App, dy: f32) -> i64 {
+    let total = s.wheel + dy
+    let steps = (total / ROW_H).to_i64()
+    s.wheel = total - steps.to_f32() * ROW_H
+    steps
+}
+
+fn App.edit_text(mut s: App, move op: EdOp, rows: u64, cols: u64) {
+    let by: i64 = if op is .Wheel { dy, .. } { s.wheel_steps(dy) } else { 0 }
+    let .Some(ix) = s.active_ix() else { s.read_ddl(move op, by, rows, cols); return }
+    let reveal = true
+    match move op {
+        .Type { text } => s.tabs[ix].ed.insert(text)
+        .Newline => s.tabs[ix].ed.newline()
+        .Backspace { word } => s.tabs[ix].ed.backspace(word)
+        .Delete { word } => s.tabs[ix].ed.delete(word)
+        .Tab { back } => s.tabs[ix].ed.tab(back)
+        .Move { to, extend } => s.tabs[ix].ed.move_by(to, extend, std.num.max(rows, 2) - 1)
+        .Press { line, col, extend, clicks } => {
+            s.dragging = true
+            let at = s.tabs[ix].ed.offset(line, col)
+            if clicks == 2 { s.tabs[ix].ed.select_word(at) }
+            else if clicks >= 3 { let l = s.tabs[ix].ed.line_at(at); s.tabs[ix].ed.select_line(l) }
+            else {
+                s.tabs[ix].ed.caret = at
+                if !extend { s.tabs[ix].ed.anchor = at }
+                s.tabs[ix].ed.goal = .None
+            }
+        }
+        .Drag { line, col } => { let at = s.tabs[ix].ed.offset(line, col); s.tabs[ix].ed.caret = at }
+        .Wheel { dx, .. } => {
+            reveal = false
+            let lines = s.tabs[ix].ed.line_count()
+            s.tabs[ix].ed.top = shift(s.tabs[ix].ed.top, by, lines)
+            if dx != 0.0 { s.tabs[ix].ed.left = shift(s.tabs[ix].ed.left, (dx / 8.0).to_i64(), 10_000) }
+        }
+        .Top { line } => { reveal = false; s.tabs[ix].ed.top = std.num.min(line, s.tabs[ix].ed.line_count() - 1) }
+        .Undo => s.tabs[ix].ed.undo_one()
+        .Redo => s.tabs[ix].ed.redo_one()
+        .Copy => { reveal = false; if s.tabs[ix].ed.has_selection() { let text = s.tabs[ix].ed.selected(); s.ops.push(.Copy { text: move text }) } }
+        .Cut => if s.tabs[ix].ed.has_selection() {
+            let text = s.tabs[ix].ed.selected()
+            s.ops.push(.Copy { text: move text })
+            s.tabs[ix].ed.erase()
+        }
+        .Paste => s.ops.push(.Paste)
+        .SelectAll => { reveal = false; s.tabs[ix].ed.anchor = 0; s.tabs[ix].ed.caret = s.tabs[ix].ed.text.len() }
+        .Comment => s.tabs[ix].ed.toggle_comment()
+    }
+    if reveal { s.tabs[ix].ed.reveal(rows, cols) }
+}
+
+/// The browser's SQL pane: scrolling, selecting and copying, but no changes.
+fn App.read_ddl(mut s: App, move op: EdOp, by: i64, rows: u64, cols: u64) {
+    match move op {
+        .Move { to, extend } => { s.ddl.move_by(to, extend, std.num.max(rows, 2) - 1); s.ddl.reveal(rows, cols) }
+        .Press { line, col, extend, clicks } => {
+            s.dragging = true
+            let at = s.ddl.offset(line, col)
+            if clicks == 2 { s.ddl.select_word(at) } else { s.ddl.caret = at; if !extend { s.ddl.anchor = at } }
+        }
+        .Drag { line, col } => { let at = s.ddl.offset(line, col); s.ddl.caret = at; s.ddl.reveal(rows, cols) }
+        .Wheel { dx, .. } => {
+            s.ddl.top = shift(s.ddl.top, by, s.ddl.line_count())
+            if dx != 0.0 { s.ddl.left = shift(s.ddl.left, (dx / 8.0).to_i64(), 10_000) }
+        }
+        .Top { line } => s.ddl.top = std.num.min(line, s.ddl.line_count() - 1)
+        .SelectAll => { s.ddl.anchor = 0; s.ddl.caret = s.ddl.text.len() }
+        .Copy => if s.ddl.has_selection() { let text = s.ddl.selected(); s.ops.push(.Copy { text: move text }) }
+        _ => {}
+    }
+}
+
+/// Gives the keyboard back to whatever the current tab shows.
+fn App.focus_page(mut s: App) {
+    s.focus = if s.active_ix() is .Some(ix) { if s.tabs[ix].kind is .Query { Focus.Editor } else { .Grid } } else { .Tree }
+}
+
+fn App.grid_op(mut s: App, op: GridOp, rows: u64, cols: u64) {
+    if op is .Grab { col } { s.sizing = .Some(col); return }
+    if op is .Size { x } {
+        if s.sizing is .Some(col) {
+            if s.active_ix() is .Some(ix) { s.tabs[ix].grid.resize(col, x) } else { s.detail_grid.resize(col, x) }
+        }
+        return
+    }
+    let by: i64 = if op is .Wheel { dy, .. } { s.wheel_steps(dy) } else { 0 }
+    let .Some(ix) = s.active_ix() else {
+        // The statistics grid in the browser only scrolls.
+        if s.detail is .Statistics && s.details.len() > 2 {
+            let count = s.details[2].rows
+            match op {
+                .Wheel { dx, .. } => {
+                    s.detail_grid.top = shift(s.detail_grid.top, by, count + 1)
+                    s.detail_grid.left = shift(s.detail_grid.left, (dx / 8.0).to_i64(), 100_000)
+                }
+                .Top { row } => s.detail_grid.top = row
+                .Left { x } => s.detail_grid.left = x
+                .Press { row, col, extend, .. } => s.detail_grid.select(row, col, extend)
+                .Copy => { let text = s.detail_grid.selection_text(s.details[2]); s.ops.push(.Copy { text: move text }) }
+                _ => {}
+            }
+            s.detail_grid.clamp_scroll(count, rows, cols)
+        }
+        return
+    }
+    let shown = s.tabs[ix].shown
+    if shown >= s.tabs[ix].tables.len() { return }
+    let width = s.tabs[ix].tables[shown].cols.len()
+    if width == 0 { return }
+    let drafting = if s.tabs[ix].data is .Some(d) { d.draft is .Some(_) } else { false }
+    let count = s.tabs[ix].tables[shown].rows + if drafting { 1 } else { 0 }
+    match op {
+        .Press { row, col, extend, clicks } => {
+            s.dragging = true
+            let editing = if s.tabs[ix].data is .Some(d) { d.edit is .Some(_) } else { false }
+            if editing { s.commit_edit(ix) }
+            if row >= count { return }
+            s.tabs[ix].grid.select(row, std.num.min(col, width - 1), extend)
+            if clicks == 2 { s.begin_edit(ix) }
+        }
+        .Drag { row, col } => if count > 0 {
+            s.tabs[ix].grid.row = std.num.min(row, count - 1)
+            s.tabs[ix].grid.col = std.num.min(col, width - 1)
+            s.tabs[ix].grid.reveal(rows, cols)
+        }
+        .Move { rows: dr, cols: dc, extend } => {
+            let r = shift(s.tabs[ix].grid.row, dr, count)
+            let c = shift(s.tabs[ix].grid.col, dc, width)
+            s.tabs[ix].grid.select(r, c, extend)
+            s.tabs[ix].grid.reveal(rows, cols)
+        }
+        .Wheel { dx, .. } => {
+            s.tabs[ix].grid.top = shift(s.tabs[ix].grid.top, by, count + 1)
+            s.tabs[ix].grid.left = shift(s.tabs[ix].grid.left, (dx / 8.0).to_i64(), 100_000)
+            s.tabs[ix].grid.clamp_scroll(count, rows, cols)
+        }
+        .Top { row } => { s.tabs[ix].grid.top = row; s.tabs[ix].grid.clamp_scroll(count, rows, cols) }
+        .Left { x } => { s.tabs[ix].grid.left = x; s.tabs[ix].grid.clamp_scroll(count, rows, cols) }
+        .Header { col } => {
+            if s.tabs[ix].busy != 0 { return }
+            let name = s.tabs[ix].tables[shown].cols[col].name.clone()
+            let sortable = false
+            s.with_data(ix) { mut d =>
+                d.desc = d.sort == name && !d.desc
+                d.sort = name.clone()
+                sortable = true
+            }
+            if sortable { s.reload(ix, "") }
+        }
+        .Copy => {
+            let text = s.tabs[ix].grid.selection_text(s.tabs[ix].tables[shown])
+            s.ops.push(.Copy { text: move text })
+            s.status = "Copied"
+        }
+        .SelectAll => if count > 0 {
+            s.tabs[ix].grid.select(0, 0, false)
+            s.tabs[ix].grid.select(count - 1, width - 1, true)
+        }
+        .Edit => s.begin_edit(ix)
+        .Grab { .. } | .Size { .. } => {}
+    }
+}
+
+fn App.act(mut s: App, a: Action) {
+    let node = s.selected
+    let kind = s.tree.nodes[node].kind
+    let name = s.tree.nodes[node].name.clone()
+    match a {
+        .AddServer => { s.form = Form { profile: Profile { name: "New server" } }; s.dialog = .Server }
+        .EditServer => {
+            let ix = s.tree.nodes[node].server
+            let profile = s.servers[ix].profile.clone()
+            s.form = Form { server: .Some(ix), port: "${profile.port}", password: s.servers[ix].password.clone(), profile: move profile }
+            s.dialog = .Server
+        }
+        .RemoveServer => s.dialog = .RemoveServer { server: s.tree.nodes[node].server }
+        .Disconnect => {
+            let ix = s.tree.nodes[node].server
+            s.disconnect(ix)
+            s.status = "Disconnected from $name"
+        }
+        .Refresh => s.refresh(node)
+        .QueryTool => {
+            let db = s.database_of(node)
+            let title = if node == 0 { "Query" } else if db.is_empty() { "Query - $name" } else { "Query - $db" }
+            s.query_tab(node, title, "", false)
+        }
+        .View100 => s.open_data(node, 100)
+        .ViewAll => s.open_data(node, 0)
+        .Count => s.query_tab(node, "Count - $name", "SELECT count(*) FROM ${s.qualified(node)};\n", true)
+        .Create => {
+            let k = if s.tree.nodes[node].folder { kind } else { Kind.Schema }
+            let table = if s.tree.relation(node) is .Some(r) { s.tree.nodes[r].name.clone() } else { "" }
+            let schema = s.tree.name_up(node, .Schema)
+            s.query_tab(node, "New object", create_template(k, if schema.is_empty() { "public" } else { schema }, table), false)
+        }
+        .Drop | .DropCascade => {
+            let cascade = a is .DropCascade
+            let sql = drop_sql(s, node, cascade)
+            let refresh = s.tree.nodes[node].parent
+            s.dialog = .Confirm { title: "Drop ${std.text.ascii_lower_str(kind.noun())} $name?", sql: move sql, cascade, node, refresh }
+        }
+        .Truncate => {
+            let sql = "TRUNCATE TABLE ${s.qualified(node)};"
+            s.dialog = .Confirm { title: "Delete every row in $name?", sql: move sql, cascade: false, node, refresh: node }
+        }
+        .Maintain => {
+            let sql = if kind is .Database { "VACUUM (VERBOSE, ANALYZE);\n" } else { "VACUUM (VERBOSE, ANALYZE) ${s.qualified(node)};\n" }
+            s.query_tab(node, "Vacuum - $name", sql, true)
+        }
+        .Reindex => s.query_tab(node, "Reindex - $name", "REINDEX ${kind.noun()} ${s.qualified(node)};\n", true)
+        .RefreshView => s.query_tab(node, "Refresh - $name", "REFRESH MATERIALIZED VIEW ${s.qualified(node)};\n", true)
+        .SelectScript | .InsertScript | .UpdateScript => {
+            let sql = s.script(node, a)
+            s.query_tab(node, "Script - $name", sql, false)
+        }
+        .CopyName => { let text = s.qualified(node); s.ops.push(.Copy { text: move text }); s.status = "Copied" }
+    }
+}
+
+/// A statement naming the relation's columns when the tree has loaded them.
+fn App.script(s: App, node: u64, a: Action) -> str {
+    let rel = s.qualified(node)
+    let cols: Vec<str> = []
+    for f in s.tree.nodes[node].kids {
+        if s.tree.nodes[f].kind is .Column { for c in s.tree.nodes[f].kids { cols.push(ident(s.tree.nodes[c].name)) } }
+    }
+    let list = if cols.is_empty() { "*" } else { std.text.join(cols, ", ") }
+    match a {
+        .InsertScript => {
+            let blanks = std.text.join([("?") for _c in cols], ", ")
+            if cols.is_empty() { "INSERT INTO $rel\nVALUES (?);\n" } else { "INSERT INTO $rel ($list)\nVALUES ($blanks);\n" }
+        }
+        .UpdateScript => {
+            let sets = std.text.join(["$c = ?" for c in cols], ",\n    ")
+            "UPDATE $rel\nSET ${if cols.is_empty() { "column = ?" } else { sets }}\nWHERE <condition>;\n"
+        }
+        _ => "SELECT $list\nFROM $rel;\n"
+    }
+}
+
+fn App.disconnect(mut s: App, ix: u64) {
+    let open: Vec<u64> = []
+    for t in s.tabs { if t.server == ix { open.push(t.id) } }
+    for id in open { s.close_tab(id) }
+    s.servers[ix].version = ""
+    let node = s.servers[ix].node
+    s.tree.unload(node)
+    s.selected = node
+    s.details = []
+    s.details_for = node
+    s.out.push((BROWSER_SLOT, Request { tab: 0, id: 0, job: .Close }))
+}
+
+fn App.accept(mut s: App) {
+    let d = std.mem.replace(mut s.dialog, .None)
+    match move d {
+        .None | .Notice { .. } | .About => {}
+        .Server => s.accept_server()
+        .Password { server, .. } => {
+            s.servers[server].password = std.mem.take(mut s.form.password)
+            let node = s.servers[server].node
+            s.load(node)
+        }
+        .Confirm { sql, node, refresh, .. } => {
+            // Dropping a database needs a session outside it.
+            let db = if s.tree.nodes[node].kind is .Database { "" } else { s.database_of(node) }
+            let server = s.tree.nodes[node].server
+            s.status = "Running..."
+            s.ask(.Change { refresh }, db, server, move sql)
+        }
+        .DeleteRow { sql } => if s.active_ix() is .Some(ix) { s.reload(ix, exactly_one(sql)) }
+        .RemoveServer { server } => {
+            s.disconnect(server)
+            // Slots in `servers` stay put because nodes refer to them by index.
+            let node = s.servers[server].node
+            s.servers[server].profile.name = ""
+            s.servers[server].password = ""
+            s.tree.nodes[0].kids.retain { k => k != node }
+            s.selected = 0
+            s.tree.layout()
+            s.ops.push(.StoreServers)
+        }
+        .CloseTab { tab } => s.close_tab(tab)
+        .Quit => s.quit = true
+        .File { use } => {
+            let path = s.input.trim()
+            let .Some(ix) = s.active_ix() else { return }
+            if path.is_empty() { return }
+            match use {
+                .Open => s.ops.push(.Open { path })
+                .Save => {
+                    let (tab, rev) = (s.tabs[ix].id, s.tabs[ix].ed.rev)
+                    let bytes = std.bytes.of_str(s.tabs[ix].ed.text)
+                    s.tabs[ix].ed.saved_rev = if rev == 0 { 0 } else { s.tabs[ix].ed.saved_rev }
+                    s.ops.push(.Save { path, bytes: move bytes, tab, rev })
+                }
+                .Export => {
+                    let shown = s.tabs[ix].shown
+                    if shown < s.tabs[ix].tables.len() {
+                        let bytes = s.tabs[ix].tables[shown].to_csv()
+                        s.ops.push(.Save { path, bytes: move bytes, tab: 0, rev: 0 })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn App.accept_server(mut s: App) {
+    let port = std.num.parse_u64(s.form.port.trim()) ?? 0
+    let why = if s.form.profile.name.trim().is_empty() { "Give the server a name" }
+        else if s.form.profile.host.trim().is_empty() { "Enter a host" }
+        else if s.form.profile.user.trim().is_empty() { "Enter a user" }
+        else if port == 0 || port > 65535 { "The port must be between 1 and 65535" }
+        else { "" }
+    if !why.is_empty() { s.form.error = move why; s.dialog = .Server; return }
+    s.form.profile.port = port
+    let form = std.mem.replace(mut s.form, Form {})
+    let Form { server, profile, password, .. } = move form
+    match server {
+        .Some(ix) => {
+            s.disconnect(ix)
+            let node = s.servers[ix].node
+            s.tree.nodes[node].name = profile.name.clone()
+            s.servers[ix].profile = move profile
+            s.servers[ix].password = move password
+        }
+        .None => {
+            let ix = s.add_server(move profile, password)
+            let node = s.servers[ix].node
+            s.selected = node
+            s.load(node)
+        }
+    }
+    s.ops.push(.StoreServers)
+}
+
+// ---- answers from the database --------------------------------------------------------------
+
+pub fn App.receive(mut s: App, move r: Reply) {
+    match move r {
+        .Started { tab, id, pid } => if s.tab_ix(tab) is .Some(ix) { if s.tabs[ix].busy == id { s.tabs[ix].pid = pid } }
+        .Done { tab, id, answer } => if tab == 0 { s.browser_answer(id, move answer) } else { s.tab_answer(tab, id, move answer) }
+    }
+}
+
+fn App.browser_answer(mut s: App, id: u64, move a: Answer) {
+    let at = s.asks.find_index { k => k.id == id }
+    let .Some(i) = at else { return }
+    let ask = try { s.asks.remove(i)? } catch { std.NotFound {} => return }
+    let fault = std.mem.replace(mut a.fault, .None)
+    match ask.what {
+        .Load { node } => {
+            let server = s.tree.nodes[node].server
+            if move fault is .Some(f) {
+                s.tree.nodes[node].load = .No
+                s.status = f.message.clone()
+                let auth = f.code == "28P01" || f.code == "28000" || f.message.starts_with("Authentication")
+                if auth && s.tree.nodes[node].kind is .Server {
+                    s.form.password = ""
+                    s.dialog = .Password { server, why: f.message.clone() }
+                    s.focus = .Dialog
+                } else {
+                    s.notice("Could not load ${s.tree.nodes[node].name}", f.show_text())
+                }
+                return
+            }
+            if s.servers[server].version.is_empty() && !(s.tree.nodes[node].kind is .Server) { return }
+            s.servers[server].version = a.version.clone()
+            let before = s.selected
+            s.tree.fill(node, a.tables)
+            s.reselect(before)
+            s.status = "Loaded ${s.tree.nodes[node].name} in ${show_ms(a.elapsed_ns)}"
+            s.fetch_details()
+        }
+        .Details { node } => {
+            s.details_busy = false
+            if s.selected == node {
+                if move fault is .Some(f) { s.details_error = f.show_text() }
+                else if a.tables.len() == 4 {
+                    s.details = std.mem.take(mut a.tables)
+                    s.ddl = if s.details[1].rows > 0 { Editor.new(s.details[1].text(0, 0)) } else { Editor {} }
+                    s.detail_grid = Grid.fit(s.details[2])
+                }
+            }
+            s.fetch_details()
+        }
+        .Change { refresh } => {
+            if move fault is .Some(f) { s.status = "Failed"; s.notice("The server refused", f.show_text()); return }
+            s.status = "Done in ${show_ms(a.elapsed_ns)}"
+            s.refresh(refresh)
+        }
+    }
+}
+
+/// After a reload, selects the new node standing for the same object as `old`.
+fn App.reselect(mut s: App, old: u64) {
+    for r in s.tree.rows { if r.0 == old { return } }
+    let (kind, folder, oid) = (s.tree.nodes[old].kind, s.tree.nodes[old].folder, s.tree.nodes[old].oid.clone())
+    let server = s.tree.nodes[old].server
+    for r in s.tree.rows {
+        let n = s.tree.nodes[r.0]
+        if n.kind == kind && n.folder == folder && n.oid == oid && n.server == server {
+            s.selected = r.0
+            return
+        }
+    }
+    let p = s.tree.nodes[old].parent
+    if old != 0 { s.selected = p; s.reselect(p) }
+}
+
+fn App.tab_answer(mut s: App, tab: u64, id: u64, move a: Answer) {
+    let .Some(ix) = s.tab_ix(tab) else { return }
+    if s.tabs[ix].busy != id { return }
+    s.tabs[ix].busy = 0
+    s.tabs[ix].elapsed_ns = a.elapsed_ns
+    s.tabs[ix].in_tx = a.in_tx
+    let fault = std.mem.replace(mut a.fault, .None)
+    if s.tabs[ix].kind is .Data { s.data_answer(ix, move a, move fault); return }
+    let text = ""
+    for n in a.notices { text.push(n); text.push("\n") }
+    if move fault is .Some(f) {
+        text.push(f.show_text())
+        s.tabs[ix].failed = true
+        s.tabs[ix].pane = .Messages
+        if f.position > 0 {
+            let (base, prefix) = (s.tabs[ix].base, s.tabs[ix].prefix)
+            s.tabs[ix].ed.mark_error(base, f.position.to_u64().saturating_sub(prefix))
+            s.tabs[ix].ed.reveal(8, 60)
+        }
+        s.status = f.message.clone()
+    } else {
+        let shown: Option<u64> = .None
+        for i in 0..a.tables.len() {
+            text.push(a.tables[i].tag)
+            text.push("\n")
+            if !a.tables[i].cols.is_empty() { shown = .Some(i) }
+        }
+        text.push("\nQuery returned successfully in ${show_ms(a.elapsed_ns)}.")
+        s.tabs[ix].tables = std.mem.take(mut a.tables)
+        s.tabs[ix].tables.retain { t => !t.cols.is_empty() }
+        if shown is .Some(_) {
+            let last = s.tabs[ix].tables.len() - 1
+            s.tabs[ix].shown = last
+            s.tabs[ix].grid = Grid.fit(s.tabs[ix].tables[last])
+            s.tabs[ix].pane = .Output
+            s.status = "${s.tabs[ix].tables[last].rows} rows"
+        } else {
+            s.tabs[ix].shown = 0
+            s.tabs[ix].pane = .Messages
+            s.status = "OK"
+        }
+    }
+    s.tabs[ix].messages = move text
+}
+
+fn App.data_answer(mut s: App, ix: u64, move a: Answer, move fault: Option<Fault>) {
+    if move fault is .Some(f) {
+        s.status = f.message.clone()
+        // Only `exactly_one` divides.
+        if f.code == "22012" { s.notice("Row not changed", "The row was changed or deleted by someone else. Reload and try again.") }
+        else { s.notice("The server refused", f.show_text()) }
+        return
+    }
+    let changed = a.tables.len() > 1
+    let data = try { a.tables.pop()? } catch { std.NotFound {} => return }
+    let known = if s.tabs[ix].data is .Some(d) { d.known } else { return }
+    if !known {
+        let names = [data.text(r, 0) for r in 0..data.rows]
+        s.with_data(ix) { mut d => d.keys = names.clone(); d.known = true }
+        s.reload(ix, "")
+        return
+    }
+    if changed { s.with_data(ix) { mut d => d.draft = .None } }
+    let old = std.mem.take(mut s.tabs[ix].grid)
+    let fresh = Grid.fit(data)
+    if old.widths.len() == fresh.widths.len() {
+        fresh.widths = old.widths.clone()
+        fresh.top = std.num.min(old.top, data.rows.saturating_sub(1))
+        fresh.left = old.left
+        fresh.select(std.num.min(old.row, data.rows.saturating_sub(1)), old.col, false)
+    }
+    s.tabs[ix].grid = move fresh
+    s.status = "${data.rows} rows in ${show_ms(a.elapsed_ns)}"
+    s.tabs[ix].tables = [move data]
+}
+
+pub fn show_ms(ns: u64) -> str {
+    let us = ns / 1000
+    if us < 1000 { return "$us us" }
+    if us < 1_000_000 {
+        let tenths = us % 1000 / 100
+        return "${us / 1000}.$tenths ms"
+    }
+    let ms = us / 1000
+    let cs = ms % 1000 / 10
+    let pad = if cs < 10 { "0" } else { "" }
+    "${ms / 1000}.$pad$cs s"
+}

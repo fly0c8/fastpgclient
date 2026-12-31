@@ -1,0 +1,158 @@
+/// The object browser's tree: a node arena that fills in as branches are opened.
+namespace fastpgclient
+
+@derive(Copy, Eq)
+pub enum Load { No, Busy, Done }
+
+pub struct Node {
+    kind: Kind
+    /// A caption such as "Tables (4)" that groups objects of `kind`.
+    folder: bool = false
+    name: str = ""
+    detail: str = ""
+    oid: str = ""
+    /// Index into `App.servers`.
+    server: u64 = 0
+    parent: u64 = 0
+    kids: Vec<u64> = []
+    open: bool = false
+    load: Load = .No
+}
+
+/// `nodes[0]` is the invisible-parent "Servers" folder and always exists.
+pub struct Tree {
+    nodes: Vec<Node>
+    /// Visible rows, top to bottom, as (node, depth).
+    rows: Vec<(u64, u64)> = []
+}
+
+pub fn Tree.new() -> Tree {
+    let t = Tree { nodes: [Node { kind: .Server, folder: true, open: true, load: .Done }] }
+    t.layout()
+    t
+}
+
+pub fn Tree.add(mut t: Tree, parent: u64, move node: Node) -> u64 {
+    let id = t.nodes.len()
+    node.parent = parent
+    t.nodes.push(move node)
+    t.nodes[parent].kids.push(id)
+    id
+}
+
+fn push_rows(nodes: [Node], id: u64, depth: u64, mut rows: Vec<(u64, u64)>) {
+    rows.push((id, depth))
+    if !nodes[id].open { return }
+    for k in nodes[id].kids { push_rows(nodes, k, depth + 1, mut rows) }
+}
+
+/// Rebuilds the visible rows; call it after any change to the shape.
+pub fn Tree.layout(mut t: Tree) {
+    let rows = std.mem.take(mut t.rows)
+    rows.clear()
+    push_rows(t.nodes, 0, 0, mut rows)
+    t.rows = move rows
+}
+
+/// The nearest enclosing object of `kind` (the node itself counts).
+pub fn Tree.up(t: Tree, id: u64, kind: Kind) -> Option<u64> {
+    let at = id
+    while at != 0 {
+        if t.nodes[at].kind == kind && !t.nodes[at].folder { return .Some(at) }
+        at = t.nodes[at].parent
+    }
+    .None
+}
+
+pub fn Tree.name_up(t: Tree, id: u64, kind: Kind) -> str {
+    if t.up(id, kind) is .Some(n) { t.nodes[n].name.clone() } else { "" }
+}
+
+/// The table, view or materialized view this node is or belongs to.
+pub fn Tree.relation(t: Tree, id: u64) -> Option<u64> {
+    let at = id
+    while at != 0 {
+        if t.nodes[at].kind is .Table | .View | .MatView && !t.nodes[at].folder { return .Some(at) }
+        at = t.nodes[at].parent
+    }
+    .None
+}
+
+pub fn Node.has_kids(n: Node) -> bool {
+    if n.folder { !n.kids.is_empty() } else { !n.kind.folders().is_empty() && (!(n.load is .Done) || !n.kids.is_empty()) }
+}
+
+pub fn Node.caption(n: Node) -> str {
+    if !n.folder { return n.name.clone() }
+    "${n.kind.plural()} (${n.kids.len()})"
+}
+
+/// Forgets what is under `id`, so opening it asks the server again.
+pub fn Tree.unload(mut t: Tree, id: u64) {
+    t.nodes[id].kids = []
+    t.nodes[id].load = .No
+    t.nodes[id].open = false
+    t.layout()
+}
+
+/// Puts the rows of `load_sql` under `id`, keeping folders open that were open before.
+pub fn Tree.fill(mut t: Tree, id: u64, tables: [Table]) {
+    let kind = t.nodes[id].kind
+    let server = t.nodes[id].server
+    let was_open: Vec<Kind> = []
+    for k in t.nodes[id].kids { if t.nodes[k].open { was_open.push(t.nodes[k].kind) } }
+    t.nodes[id].kids = []
+    for f in kind.folders() {
+        let folder = t.add(id, Node { kind: f, folder: true, server, load: .Done, open: was_open.contains(f) })
+        for tb in tables {
+            for r in 0..tb.rows {
+                if kind_from_tag(tb.text(r, 0)) is .Some(k) && k == f {
+                    let _ = t.add(folder, Node {
+                        kind: f, server, oid: tb.text(r, 1), name: tb.text(r, 2), detail: tb.text(r, 3)
+                    })
+                }
+            }
+        }
+    }
+    t.nodes[id].load = .Done
+    t.nodes[id].open = true
+    t.layout()
+}
+
+fn sample(rows: [(str, str, str)]) -> Table {
+    let t = Table { rows: rows.len() }
+    for n in ["a", "b", "c", "d"] { t.cols.push(Column { name: n.clone(), oid: 25, align: .Left }) }
+    for r in rows {
+        t.push_cell(.Some(std.bytes.of_str(r.0)))
+        t.push_cell(.Some(std.bytes.of_str(r.1)))
+        t.push_cell(.Some(std.bytes.of_str(r.2)))
+        t.push_cell(.Some(std.bytes.of_str("")))
+    }
+    t
+}
+
+test "filling a node groups rows into folders and reloading keeps them open" {
+    let t = Tree.new()
+    let s = t.add(0, Node { kind: .Server, name: "local" })
+    t.fill(s, [sample([("database", "5", "app"), ("database", "6", "demo"), ("role", "10", "me")])])
+    assert t.nodes[t.nodes[s].kids[0]].caption() == "Databases (2)"
+    // Servers, local, three closed folders.
+    assert t.rows.len() == 5
+    t.nodes[t.nodes[s].kids[0]].open = true
+    t.fill(s, [sample([("database", "5", "app"), ("role", "10", "me")])])
+    assert t.nodes[t.nodes[s].kids[0]].open
+    assert t.rows.len() == 6
+}
+
+test "objects find what encloses them" {
+    let t = Tree.new()
+    let s = t.add(0, Node { kind: .Server, name: "local" })
+    let d = t.add(s, Node { kind: .Database, name: "app" })
+    let f = t.add(d, Node { kind: .Table, folder: true })
+    let tb = t.add(f, Node { kind: .Table, name: "orders" })
+    let c = t.add(tb, Node { kind: .Column, name: "id" })
+    assert t.name_up(c, .Database) == "app"
+    assert t.relation(c) == .Some(tb)
+    assert t.relation(f) is .None
+    assert t.name_up(s, .Database) == ""
+}

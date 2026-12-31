@@ -1,0 +1,125 @@
+/// Development aid: plays a scenario against tools/demo.sql so that a headless run can save a
+/// picture of it. Build with `./build.sh shots`, pick the scenario with FASTPG_SHOT.
+namespace fastpgclient.shots
+
+/// Selects the visible tree row called `name`; loads or opens it when `open`.
+fn go(mut s: fastpgclient.App, name: str, open: bool) {
+    for i in 0..s.tree.rows.len() {
+        let n = s.tree.nodes[s.tree.rows[i].0]
+        if n.name == name || n.caption().starts_with("$name (") {
+            let was = n.open
+            fastpgclient.update(mut s, .TreePress { row: i, twisty: false, clicks: 1 })
+            if open && !was { fastpgclient.update(mut s, .TreePress { row: i, twisty: true, clicks: 1 }) }
+            return
+        }
+    }
+    s.status = "no row $name"
+}
+
+/// Opens the tree down to the demo tables.
+fn dig(mut s: fastpgclient.App, n: u64) -> bool {
+    let path = ["Databases", "demo", "Schemas", "shop", "Tables", "orders"]
+    if n < path.len() { go(mut s, path[n], true); return true }
+    false
+}
+
+fn shot_table(mut s: fastpgclient.App, n: u64) -> bool {
+    if dig(mut s, n) { return true }
+    if n == 6 { go(mut s, "Columns", true); return true }
+    if n == 7 { go(mut s, "orders", false); return true }
+    n < 10
+}
+
+fn shot_stats(mut s: fastpgclient.App, n: u64) -> bool {
+    if n == 8 { fastpgclient.update(mut s, .ShowDetail { detail: .Statistics }); fastpgclient.update(mut s, .Theme) }
+    shot_table(mut s, n)
+}
+
+fn shot_menu(mut s: fastpgclient.App, n: u64) -> bool {
+    if n == 8 { fastpgclient.update(mut s, .TreeMenu { row: 8, x: 150.0, y: 260.0 }) }
+    shot_table(mut s, n)
+}
+
+const SHOT_SQL: str = "-- Revenue per customer\nSELECT c.name, count(*) AS orders, 'x' || c.id AS tag\nFROM shop.customers c\nJOIN shop.orders o ON o.customer_id = c.id\nWHERE o.id > 10\nGROUP BY c.id, c.name\nORDER BY 2 DESC;\n\nSELECT n, repeat('ab', n % 40) AS txt, CASE WHEN n % 3 = 0 THEN NULL ELSE n * 1.5 END AS v, now() AS at\nFROM generate_series(1, 5000) n;\n"
+
+fn shot_query(mut s: fastpgclient.App, n: u64) -> bool {
+    if n == 0 {
+        fastpgclient.update(mut s, .Act { action: .QueryTool })
+        fastpgclient.update(mut s, .Ed { op: .Type { text: SHOT_SQL }, rows: 14, cols: 90 })
+        fastpgclient.update(mut s, .Run)
+        return true
+    }
+    if n == 1 {
+        fastpgclient.update(mut s, .Grid { op: .Press { row: 1, col: 1, extend: false, clicks: 1 }, rows: 10, cols: 90 })
+        fastpgclient.update(mut s, .Grid { op: .Press { row: 4, col: 2, extend: true, clicks: 1 }, rows: 10, cols: 90 })
+        fastpgclient.update(mut s, .Release)
+        fastpgclient.update(mut s, .Ed { op: .Press { line: 1, col: 7, extend: false, clicks: 1 }, rows: 14, cols: 90 })
+        fastpgclient.update(mut s, .Ed { op: .Press { line: 2, col: 9, extend: true, clicks: 1 }, rows: 14, cols: 90 })
+        fastpgclient.update(mut s, .Release)
+    }
+    n < 3
+}
+
+fn shot_error(mut s: fastpgclient.App, n: u64) -> bool {
+    if n == 0 {
+        fastpgclient.update(mut s, .Act { action: .QueryTool })
+        fastpgclient.update(mut s, .Ed { op: .Type { text: "SELECT 1;\n\nSELECT nme\nFROM shop.customers;\n" }, rows: 14, cols: 90 })
+        fastpgclient.update(mut s, .Run)
+    }
+    n < 3
+}
+
+/// Half a million rows, scrolled to the end; the status bar shows how long the query took.
+fn shot_big(mut s: fastpgclient.App, n: u64) -> bool {
+    if n == 0 {
+        fastpgclient.update(mut s, .Act { action: .QueryTool })
+        fastpgclient.update(mut s, .Ed { op: .Type { text: "SELECT n, md5(n::text), n * 1.5 AS v, now() FROM generate_series(1, 500000) n" }, rows: 14, cols: 90 })
+        fastpgclient.update(mut s, .Run)
+    } else {
+        fastpgclient.update(mut s, .Grid { op: .Move { rows: 10_000 * n.to_i64(), cols: 0, extend: false }, rows: 15, cols: 90 })
+    }
+    n < 60
+}
+
+fn shot_data(mut s: fastpgclient.App, n: u64) -> bool {
+    if n < 6 { return dig(mut s, n) }
+    if n == 6 { fastpgclient.update(mut s, .Act { action: .View100 }); return true }
+    if n == 7 { fastpgclient.update(mut s, .AddRow); fastpgclient.update(mut s, .Grid { op: .Top { row: 0 }, rows: 20, cols: 100 }) }
+    if n == 8 { fastpgclient.update(mut s, .Grid { op: .Press { row: 2, col: 2, extend: false, clicks: 2 }, rows: 20, cols: 100 }) }
+    n < 10
+}
+
+fn shot_server(mut s: fastpgclient.App, n: u64) -> bool {
+    if n == 0 { fastpgclient.update(mut s, .Act { action: .AddServer }) }
+    n < 2
+}
+
+fn shot_drop(mut s: fastpgclient.App, n: u64) -> bool {
+    if n == 8 { fastpgclient.update(mut s, .Act { action: .DropCascade }) }
+    shot_table(mut s, n)
+}
+
+layer Play(name: str): fastpgclient.Script {
+    fn step(mut s: fastpgclient.App, n: u64) -> bool { play(mut s, name, n) }
+}
+
+fn play(mut s: fastpgclient.App, name: str, n: u64) -> bool {
+    match name[..] {
+        "stats" => shot_stats(mut s, n)
+        "menu" => shot_menu(mut s, n)
+        "query" => shot_query(mut s, n)
+        "error" => shot_error(mut s, n)
+        "big" => shot_big(mut s, n)
+        "data" => shot_data(mut s, n)
+        "server" => shot_server(mut s, n)
+        "drop" => shot_drop(mut s, n)
+        _ => shot_table(mut s, n)
+    }
+}
+
+pub fn main() -> u8 fails { std.os.Errno } {
+    provide { std.sys.Host, ui.WindowHost, crypto.Unaudited, tls.Unaudited, fastpgclient.WakeSys, std.tasks.PoolTasks } {
+        let name = std.sys.Env.var_non_empty("FASTPG_SHOT") ?? "table"
+        provide { Play(name) } { fastpgclient.run_app(true)? }
+    }
+}

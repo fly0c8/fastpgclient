@@ -1,0 +1,132 @@
+:root {
+  --bg: #fff; --panel: #f7f8fa; --bar: #eceff3; --line: #d3d8df; --text: #1d2430; --dim: #5f6980; --accent: #2563a8; --on-accent: #fff;
+  --pick: #cfe1f7; --hover: #e2e8f0; --stripe: #f6f8fb; --danger: #b3261e; --keyword: #1f4fbf; --string: #9a3412; --comment: #56704e; --number: #0f766e;
+  --mono: ui-monospace, "SF Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+[data-theme=dark] {
+  --bg: #1b1e24; --panel: #20242b; --bar: #282d36; --line: #3a414d; --text: #e3e7ee; --dim: #97a1b3; --accent: #5b9dea; --on-accent: #10151c;
+  --pick: #2d4665; --hover: #323945; --stripe: #1f232a; --danger: #ff8a80; --keyword: #82aaff; --string: #e5a07b; --comment: #8fae85; --number: #7fd1c3;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body { display: grid; grid-template-rows: 40px minmax(0, 1fr) 24px; background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, sans-serif; overflow: hidden; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+button { font: inherit; color: inherit; background: none; border: 0; border-radius: 4px; padding: 4px 9px; white-space: nowrap; }
+button:hover:not(:disabled) { background: var(--hover); }
+button:active:not(:disabled) { background: var(--pick); }
+button:disabled { opacity: .45; }
+input, select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; min-width: 0; }
+
+.bar { display: flex; align-items: center; gap: 2px; padding: 0 8px; background: var(--bar); border-bottom: 1px solid var(--line); overflow: hidden; }
+.bar.light { background: var(--panel); height: 35px; flex: none; }
+.gap { flex: 1; }
+.rule { width: 1px; height: 18px; background: var(--line); margin: 0 4px; flex: none; }
+.where { color: var(--dim); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+#body { display: flex; min-height: 0; }
+main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#pages { flex: 1; min-height: 0; position: relative; }
+.page { position: absolute; inset: 0; display: flex; flex-direction: column; }
+.split { background: var(--bar); flex: none; touch-action: none; }
+.split:hover { background: var(--pick); }
+.split.vertical { width: 5px; cursor: col-resize; }
+.split.horizontal { height: 5px; cursor: row-resize; }
+
+#tree { width: 300px; flex: none; overflow: auto; background: var(--panel); position: relative; }
+#tree .row { position: absolute; left: 0; min-width: 100%; height: 22px; display: flex; align-items: center; gap: 5px; padding-right: 8px; white-space: nowrap; cursor: default; user-select: none; }
+#tree .row:hover { background: var(--hover); }
+#tree .row[aria-selected=true] { background: var(--pick); }
+.twist { width: 14px; text-align: center; color: var(--dim); flex: none; }
+.badge { width: 15px; height: 15px; border-radius: 3px; color: #fff; font: 700 10px/15px system-ui, sans-serif; text-align: center; flex: none; background: var(--dim); }
+.folder > .badge { opacity: .6; }
+.server > .badge { background: #4b6b8a; } .database > .badge { background: #b7791f; } .schema > .badge { background: #7c5cbf; }
+.table > .badge { background: #2563a8; } .view > .badge, .matview > .badge { background: #0f766e; } .sequence > .badge { background: #9a3412; }
+.function > .badge { background: #3f7d3a; } .type > .badge { background: #8a4b7a; } .column > .badge { background: #5f6b7d; }
+.constraint > .badge { background: #a8452f; } .index > .badge { background: #3d7f9c; } .trigger > .badge { background: #a16207; }
+.extension > .badge { background: #5c7a29; } .role > .badge { background: #8b3f5e; } .tablespace > .badge { background: #57606f; }
+.off > .badge { background: var(--dim); }
+.detail { color: var(--dim); font-size: 12px; }
+
+#tabs { display: flex; align-items: end; gap: 2px; height: 32px; padding: 0 6px; background: var(--bar); border-bottom: 1px solid var(--line); overflow: hidden; flex: none; }
+.tab { display: flex; align-items: center; min-width: 0; border-radius: 5px 5px 0 0; color: var(--dim); }
+.tab:hover { background: var(--hover); }
+.tab.on { background: var(--bg); color: var(--text); }
+.tab > button:first-child { overflow: hidden; text-overflow: ellipsis; padding: 4px 8px 4px 12px; background: none; }
+.tab.busy > button:first-child::before { content: "● "; color: var(--accent); }
+.tab .close { padding: 0 5px; margin-right: 5px; color: var(--dim); }
+.subtabs { display: flex; height: 28px; background: var(--panel); border-bottom: 1px solid var(--line); overflow: auto hidden; scrollbar-width: none; flex: none; }
+.subtabs button { border-radius: 0; padding: 4px 12px; color: var(--dim); }
+.subtabs button.on, .bar button.on { font-weight: 600; color: var(--accent); }
+
+#status { display: flex; align-items: center; gap: 16px; padding: 0 10px; background: var(--bar); border-top: 1px solid var(--line); color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; }
+#message { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+#tx { color: var(--danger); }
+#status span:empty { display: none; }
+#message:empty { display: block !important; }
+
+.pane { flex: 1; min-height: 0; overflow: auto; }
+.pane.text { margin: 0; padding: 10px; font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.failed { color: var(--danger); }
+.hint { padding: 14px; color: var(--dim); white-space: pre-wrap; }
+.hint.failed { color: var(--danger); }
+.welcome { padding: 40px; }
+.welcome p { color: var(--dim); margin: 8px 0 18px; }
+.pairs { border-collapse: collapse; width: 100%; }
+.pairs th { position: sticky; top: 0; background: var(--bar); text-align: left; padding: 4px 10px; }
+.pairs td { padding: 3px 10px; vertical-align: top; overflow-wrap: anywhere; white-space: pre-wrap; }
+.pairs td:first-child, .pairs th:first-child { width: 260px; }
+.pairs tr:nth-child(even) td { background: var(--stripe); }
+
+/* The textarea's own text is invisible; .code draws the same text, coloured, behind it. */
+.editor { position: relative; overflow: hidden; background: var(--bg); min-height: 0; --line-h: 20px; font: 13px/var(--line-h) var(--mono); tab-size: 4; font-variant-ligatures: none; }
+.editor textarea { position: absolute; inset: 0 0 0 56px; width: calc(100% - 56px); height: 100%; margin: 0; padding: 0 6px; border: 0; outline: 0; resize: none; font: inherit; tab-size: inherit; letter-spacing: 0; white-space: pre; overflow: auto; background: none; color: transparent; caret-color: var(--text); }
+.editor textarea::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); color: transparent; }
+.editor .layer { position: absolute; inset: 0 0 0 56px; overflow: hidden; pointer-events: none; }
+.editor .code { position: absolute; left: 6px; top: 0; margin: 0; font: inherit; white-space: pre; }
+.editor .here { position: absolute; left: 0; right: 0; height: var(--line-h); background: var(--stripe); }
+.editor .gutter { position: absolute; left: 0; top: 0; bottom: 0; width: 56px; background: var(--panel); overflow: hidden; color: var(--dim); text-align: right; font-size: 12px; user-select: none; }
+.editor .gutter pre { position: absolute; right: 10px; margin: 0; font: inherit; }
+.keyword { color: var(--keyword); } .string { color: var(--string); } .comment { color: var(--comment); } .number { color: var(--number); }
+.wrong { text-decoration: underline wavy var(--danger); }
+
+.grid { flex: 1; min-height: 0; min-width: 0; display: grid; grid-template: 24px minmax(0, 1fr) / 56px minmax(0, 1fr); font: 13px/22px var(--mono); outline: 0; }
+.grid .corner, .grid .head { background: var(--bar); }
+.grid .head, .grid .gutter { position: relative; overflow: hidden; }
+.grid .gutter { background: var(--panel); color: var(--dim); font-size: 12px; text-align: right; user-select: none; }
+.grid .gutter div { position: absolute; right: 8px; }
+.grid .slide { position: absolute; inset: 0 auto auto 0; }
+.grid .title { position: absolute; height: 24px; line-height: 24px; padding: 0 8px; font: 600 13px/24px system-ui, sans-serif; border-right: 1px solid var(--line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: none; }
+.grid .title i { position: absolute; right: 0; top: 0; bottom: 0; width: 7px; cursor: col-resize; touch-action: none; }
+.grid .cells { position: relative; overflow: auto; user-select: none; cursor: default; }
+/* Cells are replaced on every draw, so clicks go to what lies under them, which stays. */
+.grid .cell, .grid .stripe { pointer-events: none; }
+.grid .cell { position: absolute; height: 22px; padding: 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.grid .stripe { position: absolute; left: 0; height: 22px; background: var(--stripe); }
+.grid .cell.right { text-align: right; }
+.grid .cell.null { color: var(--dim); opacity: .75; text-align: left; }
+.grid .cell.on { background: var(--pick); }
+.grid:focus-within .cell.at { box-shadow: inset 0 0 0 1px var(--accent); }
+.grid .cells input { position: absolute; z-index: 1; height: 28px; font: inherit; padding: 0 6px; border: 2px solid var(--accent); }
+
+dialog { width: min(480px, 94vw); padding: 20px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 30px #0006; }
+dialog::backdrop { background: #0006; }
+dialog h2 { font-size: 16px; font-weight: 600; margin: 0 0 12px; overflow-wrap: anywhere; }
+dialog p { margin: 0 0 12px; white-space: pre-line; overflow-wrap: anywhere; }
+dialog pre { margin: 0 0 12px; padding: 8px; max-height: 40vh; overflow: auto; font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
+dialog label { display: grid; grid-template-columns: 130px 1fr; align-items: center; color: var(--dim); margin-bottom: 8px; }
+dialog dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0 0 12px; }
+dialog dt { font-family: var(--mono); } dialog dd { margin: 0; }
+.buttons { display: flex; justify-content: end; gap: 8px; margin-top: 16px; }
+.solid { padding: 6px 16px; border: 1px solid var(--line); background: var(--bar); }
+.solid.primary, .solid.primary:hover:not(:disabled) { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.solid.danger, .solid.danger:hover:not(:disabled) { background: var(--danger); border-color: var(--danger); color: var(--on-accent); }
+.solid.primary:hover, .solid.danger:hover { filter: brightness(1.1); }
+
+.menu { position: fixed; z-index: 10; width: 210px; padding: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 16px #0004; }
+.menu button { display: block; width: 100%; text-align: left; }
+.menu button:hover, .menu button:focus { background: var(--pick); outline: 0; }
+.menu .danger { color: var(--danger); }

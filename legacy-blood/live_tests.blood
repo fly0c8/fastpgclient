@@ -1,0 +1,221 @@
+/// Tests against a real server; see test.sh. They pass without doing anything when
+/// FASTPG_TEST_PORT is unset.
+namespace fastpgclient
+
+fn live_target() -> Option<Target> needs { std.sys.Env } {
+    let .Some(p) = std.sys.Env.var("FASTPG_TEST_PORT") else { return .None }
+    let port = std.num.parse_u64(p) ?? 0
+    .Some(Target { host: "127.0.0.1", port: port.to_u16(), user: "postgres", password: "testpw", database: "demo" })
+}
+
+fn ask(mut c: pg.Conn, sql: str) -> Vec<Table> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let a = Answer {}
+    run_sql(mut c, sql, mut a)
+    if a.fault is .Some(f) {
+        dbg(f.show_text())
+        dbg(sql.clone())
+        assert false
+    }
+    move a.tables
+}
+
+/// Opens every branch below `id` and asks for each object's details.
+fn crawl(mut c: pg.Conn, mut t: Tree, id: u64, mut seen: Vec<Kind>, mut empty: Vec<str>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let kind = t.nodes[id].kind
+    if !t.nodes[id].folder {
+        let oid = t.nodes[id].oid.clone()
+        let d = ask(mut c, details_sql(kind, oid))
+        assert d.len() == 4
+        if !seen.contains(kind) { seen.push(kind) }
+        // Every object must describe itself, and its SQL must not collapse to NULL.
+        if d[0].rows == 0 || d[1].rows != 1 || d[1].is_null(0, 0) { empty.push("${kind} ${t.nodes[id].name}") }
+        let sql = load_sql(kind, oid)
+        if !sql.is_empty() { t.fill(id, ask(mut c, sql)) }
+    }
+    for k in t.nodes[id].kids.clone() {
+        let n = t.nodes[k].name.clone()
+        // The system schemas hold thousands of functions of the same few kinds.
+        if t.nodes[k].kind is .Schema && !t.nodes[k].folder && n != "shop" { continue }
+        crawl(mut c, mut t, k, mut seen, mut empty)
+    }
+}
+
+test "live: every catalog query runs on every kind of object" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        if live_target() is .Some(target) {
+            let c = open_session(target)?
+            let t = Tree.new()
+            let s = t.add(0, Node { kind: .Server, name: "live", oid: "0" })
+            let seen: Vec<Kind> = []
+            let empty: Vec<str> = []
+            crawl(mut c, mut t, s, mut seen, mut empty)
+            c.close()
+            assert empty == []
+            assert seen.len() == 16
+        }
+    }
+}
+
+/// The object's SQL pane for `schema.name`.
+fn ddl_of(mut c: pg.Conn, kind: Kind, id_sql: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let id = ask(mut c, id_sql)[0].text(0, 0)
+    ask(mut c, details_sql(kind, id))[1].text(0, 0)
+}
+
+test "live: table SQL recreates an equal table" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        if live_target() is .Some(target) {
+            let c = open_session(target)?
+            let _ = ask(mut c, "BEGIN")
+            let orders = ddl_of(mut c, .Table, "SELECT 'shop.orders'::regclass::oid")
+            let odd = ddl_of(mut c, .Table, "SELECT 'shop.\"Odd Table\"'::regclass::oid")
+            let events = ddl_of(mut c, .Table, "SELECT 'shop.events'::regclass::oid")
+            let _ = ask(mut c, "DROP TABLE shop.orders CASCADE; DROP TABLE shop.\"Odd Table\", shop.events")
+            let _ = ask(mut c, orders)
+            let _ = ask(mut c, odd)
+            let _ = ask(mut c, events)
+            let orders2 = ddl_of(mut c, .Table, "SELECT 'shop.orders'::regclass::oid")
+            let odd2 = ddl_of(mut c, .Table, "SELECT 'shop.\"Odd Table\"'::regclass::oid")
+            let _ = ask(mut c, "ROLLBACK")
+            c.close()
+            assert orders2 == orders
+            assert odd2 == odd
+            assert orders.contains("CREATE INDEX orders_open_idx") && orders.contains("CREATE TRIGGER orders_touch")
+        }
+    }
+}
+
+/// Serves everything `s` has queued, as main.blood would, until nothing is left.
+fn serve(mut s: App, fd: i32)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, WakeSys }
+{
+    while !s.out.is_empty() {
+        for x in std.mem.take(mut s.out) {
+            let inbox = std.sync.Channel.unbounded<Request>()
+            let outbox = std.sync.Channel.unbounded<Reply>()
+            let _ = inbox.send(x.1.clone())
+            std.sync.Channel.close(inbox)
+            work(inbox, outbox, fd)
+            while outbox.try_recv() is .Ok(r) { s.receive(r.clone()) }
+            std.sync.Channel.release(move inbox)
+            std.sync.Channel.release(move outbox)
+        }
+    }
+}
+
+fn find(s: App, kind: Kind, folder: bool, name: str) -> u64 {
+    for r in s.tree.rows {
+        let n = s.tree.nodes[r.0]
+        if n.kind == kind && n.folder == folder && (folder || n.name == name) { return r.0 }
+    }
+    dbg(name.clone())
+    assert false
+    0
+}
+
+test "live: browse to a table, change, add and delete a row, and drop the table" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited, WakeSys } {
+        if live_target() is .Some(target) {
+            let fd = wake_open()?
+            let c = open_session(target)?
+            let _ = ask(mut c, "DROP TABLE IF EXISTS public.\"Edit Me\"; CREATE TABLE public.\"Edit Me\" (a int, \"B b\" text, c text DEFAULT 'dflt', PRIMARY KEY (a, \"B b\")); INSERT INTO public.\"Edit Me\" VALUES (1, 'it''s', 'x'), (2, 'two', NULL)")
+            let s = App.new()
+            let p = Profile { name: "live", host: target.host.clone(), port: target.port.to_u64(), user: "postgres", database: "demo", sslmode: "disable" }
+            let ix = s.add_server(move p, target.password)
+            s.connect(s.servers[ix].node)
+            serve(mut s, fd)
+            for step in [(Kind.Database, true, ""), (Kind.Database, false, "demo"), (Kind.Schema, true, ""), (Kind.Schema, false, "public"), (Kind.Table, true, "")] {
+                let n = find(s, step.0, step.1, step.2)
+                s.toggle(n, true)
+                serve(mut s, fd)
+            }
+            let node = find(s, .Table, false, "Edit Me")
+            s.select_node(node)
+            serve(mut s, fd)
+            assert s.ddl.text.contains("CREATE TABLE public.\"Edit Me\"")
+            update(mut s, .Act { action: .View100 })
+            serve(mut s, fd)
+            assert s.tabs[0].tables[0].rows == 2
+            // Change c of the first row.
+            update(mut s, .Grid { op: .Press { row: 0, col: 2, extend: false, clicks: 2 }, rows: 20, cols: 90 })
+            update(mut s, .CellText { v: "né'w\\" })
+            update(mut s, .CellCommit)
+            serve(mut s, fd)
+            assert s.dialog is .None
+            assert s.tabs[0].tables[0].text(0, 2) == "né'w\\"
+            // Add a row, leaving c to its default.
+            update(mut s, .AddRow)
+            update(mut s, .Grid { op: .Press { row: 2, col: 0, extend: false, clicks: 2 }, rows: 20, cols: 90 })
+            update(mut s, .CellText { v: "3" })
+            update(mut s, .Grid { op: .Press { row: 2, col: 1, extend: false, clicks: 2 }, rows: 20, cols: 90 })
+            update(mut s, .CellText { v: "three" })
+            update(mut s, .SaveRow)
+            serve(mut s, fd)
+            assert s.tabs[0].tables[0].rows == 3 && s.tabs[0].tables[0].text(2, 2) == "dflt"
+            // Someone else deletes row 2 first: the edit must be refused, not silently lost.
+            let _ = ask(mut c, "DELETE FROM public.\"Edit Me\" WHERE a = 2")
+            update(mut s, .Grid { op: .Press { row: 1, col: 2, extend: false, clicks: 2 }, rows: 20, cols: 90 })
+            update(mut s, .CellText { v: "late" })
+            update(mut s, .CellCommit)
+            serve(mut s, fd)
+            assert s.dialog is .Notice { .. }
+            update(mut s, .Dismiss)
+            // Delete the first row.
+            update(mut s, .Grid { op: .Press { row: 0, col: 0, extend: false, clicks: 1 }, rows: 20, cols: 90 })
+            update(mut s, .AskDeleteRow)
+            update(mut s, .Accept)
+            serve(mut s, fd)
+            assert s.tabs[0].tables[0].rows == 1 && s.tabs[0].tables[0].text(0, 0) == "3"
+            // Drop it from the tree.
+            update(mut s, .Show { tab: 0 })
+            update(mut s, .Act { action: .Drop })
+            update(mut s, .Accept)
+            serve(mut s, fd)
+            assert s.dialog is .None
+            for r in s.tree.rows { assert s.tree.nodes[r.0].name != "Edit Me" }
+            c.close()
+        }
+    }
+}
+
+test "live: a running query is cancelled while another session keeps working" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited, WakeSys, std.tasks.PoolTasks } {
+        if live_target() is .Some(target) {
+            let fd = wake_open()?
+            let slow = std.sync.Channel.unbounded<Request>()
+            let other = std.sync.Channel.unbounded<Request>()
+            let replies = std.sync.Channel.unbounded<Reply>()
+            let trail: Vec<str> = []
+            let began = std.sys.Clock.now()
+            scope {
+                let a = fork { work(slow, replies, fd) }
+                let b = fork { work(other, replies, fd) }
+                let _ = slow.send(Request { tab: 1, id: 1, job: .Run { target: target.clone(), sql: "SELECT pg_sleep(30)" } })
+                let done: u64 = 0
+                while done < 2 {
+                    match replies.recv() catch { std.sync.ChannelClosed { .. } => break } {
+                        .Started { tab, pid, .. } => if tab == 1 {
+                            // Let the sleep begin, prove the other session answers, then cancel.
+                            std.sys.Clock.sleep(std.time.millis(200))
+                            let _ = other.send(Request { tab: 2, id: 2, job: .Run { target: target.clone(), sql: "SELECT 1" } })
+                            let _ = other.send(Request { tab: 2, id: 0, job: .Cancel { target: target.clone(), pid } })
+                        }
+                        .Done { tab, answer, .. } => {
+                            done += 1
+                            trail.push(if answer.fault is .Some(f) { "$tab ${f.code}" } else { "$tab ok" })
+                        }
+                    }
+                }
+                std.sync.Channel.close(slow)
+                std.sync.Channel.close(other)
+                a.cancel()
+                b.cancel()
+            }
+            std.sync.Channel.release(move slow)
+            std.sync.Channel.release(move other)
+            std.sync.Channel.release(move replies)
+            assert trail == ["2 ok", "1 57014"]
+            assert std.sys.Clock.now() - began < 10_000_000_000
+        }
+    }
+}

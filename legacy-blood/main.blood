@@ -1,0 +1,191 @@
+/// Startup, and the loop that connects the window, the database workers, files and the clipboard.
+namespace fastpgclient
+
+const USAGE: str = "usage: fastpgclient [postgres://user:password@host:port/database] [file.sql]"
+
+/// `~/.pgpass` text, ignored like libpq does when others can read it.
+fn read_pgpass() -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var_non_empty("PGPASSFILE") ?? std.path.join(std.sys.home_dir() ?? ".", ".pgpass")
+    try {
+        if std.sys.Fs.stat(path)?.mode & 0o077 != 0 { return "" }
+        std.sys.Fs.read_text(path)?
+    } catch { _ => "" }
+}
+
+fn with_password(move t: Target, pgpass: str) -> Target {
+    if t.password.is_empty() {
+        t.password = pgpass_find(pgpass, t.host, t.port.to_u64(), t.database, t.user) ?? ""
+    }
+    t
+}
+
+/// Carries out one queued effect and returns what to tell `update`.
+fn perform(move op: Op, s: App, host: u64, path: str, may_store: bool) -> Option<Msg> needs { std.sys.Fs, ui.WindowHost } {
+    match move op {
+        .Copy { text } => if ui.engine.host_clipboard_write(host, text) { .None } else { .Some(.Failed { text: "The clipboard is not available." }) }
+        .Paste => match ui.engine.host_clipboard_read(host) {
+            .Some(text) => .Some(.Pasted { text })
+            .None => .None
+        }
+        .Open { path: file } => try {
+            let text = std.sys.Fs.read_text(file)?
+            .Some(.Opened { path: file, text })
+        } catch {
+            std.sys.IoError { .. } => .Some(.Failed { text: "Can't read $file. Check the path and its permissions." })
+            std.Malformed { .. } => .Some(.Failed { text: "$file is not UTF-8 text." })
+        }
+        .Save { path: file, bytes, tab, rev } => try {
+            std.sys.Fs.write_atomic(file, bytes)?
+            .Some(.Saved { path: file, tab, rev })
+        } catch { e => .Some(.Failed { text: "Can't save $file: $e" }) }
+        .StoreServers => {
+            if !may_store { return .Some(.Failed { text: "$path could not be read at startup, so it is left alone and changes are not saved." }) }
+            let saved = Saved { light: s.light }
+            for x in s.servers { if !x.temporary && !x.profile.name.is_empty() { saved.servers.push(x.profile.clone()) } }
+            try { store_saved(path, saved)?; .None } catch { e => .Some(.Failed { text: "Can't save $path: $e" }) }
+        }
+    }
+}
+
+/// Applies the command line: a server to connect to and a file to open.
+fn start_with(mut s: App, args: [str]) -> Option<str> needs { std.sys.Fs } {
+    let node: u64 = 0
+    for a in args {
+        if a.starts_with("postgres://") || a.starts_with("postgresql://") {
+            let c = try { pg.Config.from_url(a)? } catch { _ => return .Some("not a valid connection URL") }
+            let mode = match c.sslmode { .Disable => "disable", .Require => "require", .VerifyFull => "verify-full", _ => "prefer" }
+            let p = Profile { name: "${c.host}:${c.port}", host: c.host.clone(), port: c.port.to_u64(), user: c.user.clone(), database: c.database.clone(), sslmode: mode }
+            let ix = s.add_server(move p, c.password)
+            s.servers[ix].temporary = true
+            node = s.servers[ix].node
+            s.connect(node)
+        } else if a.starts_with("-") {
+            return .Some(USAGE)
+        } else {
+            let text = try { std.sys.Fs.read_text(a)? } catch { _ => return .Some("can't read $a") }
+            if node == 0 { return .Some("give a connection URL before the file") }
+            s.open_file(node, a, text)
+        }
+    }
+    .None
+}
+
+/// Drives the app without a person: `step` runs each time the database is idle, and the program
+/// ends when it returns false. shots/shots.blood uses it to take pictures.
+pub service Script {
+    fn step(mut s: App, n: u64) -> bool
+}
+
+/// The normal program: nothing is scripted.
+layer ByHand: Script {
+    fn step(mut s: App, n: u64) -> bool { false }
+}
+
+pub fn main() -> u8 fails { std.os.Errno } {
+    provide { std.sys.Host, ui.WindowHost, crypto.Unaudited, tls.Unaudited, WakeSys, std.tasks.PoolTasks, ByHand } { run_app(false)? }
+}
+
+/// Runs the application, letting `Script` drive it when `scripted`.
+pub fn run_app(scripted: bool) -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random
+        std.sys.TlsRoots, ui.WindowHost, crypto.Crypto, tls.Tls, WakeSys, std.tasks.Tasks, Script
+    }
+    fails { std.os.Errno }
+{
+    let s = App.new()
+    let path = config_path()
+    let may_store = true
+    match load_saved(path) {
+        .Ok(saved) => {
+            s.light = saved.light
+            for p in saved.servers { let _ = s.add_server(p.clone(), "") }
+        }
+        .Err(text) => { may_store = false; update(mut s, .Failed { text }) }
+    }
+    let args: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        i += 1
+        // The window layer reads these itself.
+        if a == "--headless-render" || a == "--frames" { i += 1; continue }
+        args.push(a.clone())
+    }
+    if start_with(mut s, args) is .Some(why) { std.sys.Stdio.eprintln("fastpgclient: $why"); return 2 }
+
+    let pgpass = read_pgpass()
+    let fd = wake_open()?
+    let inboxes = Vec.new_linear<std.sync.Channel<Request>>()
+    for _ in 0..SLOTS { inboxes.push_linear(std.sync.Channel.unbounded<Request>()) }
+    let replies = std.sync.Channel.unbounded<Reply>()
+    let code: u8 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for n in 0..SLOTS { tasks.push_linear(fork { work(inboxes[n], replies, fd) }) }
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let going = true
+        let steps: u64 = 0
+        while going {
+            for x in std.mem.take(mut s.out) {
+                let (slot, req) = x
+                let Request { tab, id, job } = req.clone()
+                let job = match move job {
+                    .Run { target, sql } => Job.Run { target: with_password(move target, pgpass), sql: move sql }
+                    .Cancel { target, pid } => Job.Cancel { target: with_password(move target, pgpass), pid }
+                    .Close => Job.Close
+                }
+                let _ = inboxes[slot].send(Request { tab, id, job: move job })
+            }
+            going = r.next(mut s, { s, mut sh =>
+                let theme = if s.light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+                sh.window_with(ui.app.MAIN, "FastPgClient", ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.Size { w: 1280.0, h: 800.0 }, min: .Some(ui.Size { w: 760.0, h: 460.0 }) }, theme
+                })
+                sh.on_close(.Quit)
+                sh.fd(fd, .Wake)
+                if s.waiting() { sh.every("tick", std.time.millis(100), .Tick) }
+            }, { _id, s, mut v => draw(s, mut v) }, { mut s, move m, mut c =>
+                s.now_ns = std.sys.Clock.now()
+                if m is .Wake {
+                    wake_clear(fd)
+                    loop {
+                        match move replies.try_recv() {
+                            .Ok(x) => s.receive(move x)
+                            .Err(_) => break
+                        }
+                    }
+                } else {
+                    update(mut s, move m)
+                }
+                if s.focus.id() is .Some(id) { c.focus(id) }
+                s.focus = .None
+                if s.quit { c.quit() }
+            })
+            if r.has_open_error(ui.app.MAIN) {
+                std.sys.Stdio.eprintln("fastpgclient: can't open a window; is a display available?")
+                code = 1
+                break
+            }
+            if scripted && !s.quit && !s.waiting() && s.asks.is_empty() && s.out.is_empty() {
+                if !Script.step(mut s, steps) { s.quit = true }
+                steps += 1
+                wake_signal(fd)
+            }
+            let ops = std.mem.take(mut s.ops)
+            if !ops.is_empty() {
+                let host = r.window_handle(ui.app.MAIN)
+                for op in ops {
+                    if perform(op.clone(), s, host, path, may_store) is .Some(m) { update(mut s, m.clone()) }
+                }
+                // Redraw with the outcome.
+                wake_signal(fd)
+            }
+        }
+        for n in 0..SLOTS { std.sync.Channel.close(inboxes[n]) }
+        Vec.drain_with(move tasks) { move t => t.cancel() }
+    }
+    Vec.drain_with(move inboxes) { move ch => std.sync.Channel.release(move ch) }
+    std.sync.Channel.release(move replies)
+    code
+}

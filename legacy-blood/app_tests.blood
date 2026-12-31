@@ -1,0 +1,237 @@
+/// Drives the real view with input events and the real update, without a window or database.
+namespace fastpgclient
+
+struct Rig { scene: ui.Scene<Msg>, shell: ui.FakeShell }
+
+fn Rig.new(s: App) -> Rig {
+    let r = Rig { scene: ui.Scene.open<Msg>(256, 1200.0, 800.0), shell: ui.FakeShell {} }
+    r.settle(s)
+    r
+}
+
+fn Rig.settle(mut r: Rig, s: App) {
+    for _ in 0..3 { let _ = r.scene.step_with(s, mut r.shell, ui.OutlineText {}, { s, mut v => draw(s, mut v) }) }
+}
+
+/// Routes one event the way main.blood does, then draws.
+fn Rig.send(mut r: Rig, mut s: App, ev: ui.Input) {
+    r.scene.input_with(mut s, ev, { s, mut v => draw(s, mut v) }, { mut s, move m, move c =>
+        update(mut s, move m)
+        if s.focus.id() is .Some(id) { c.focus(id) }
+        s.focus = .None
+        move c
+    })
+    r.settle(s)
+}
+
+fn Rig.key(mut r: Rig, mut s: App, key: ui.KeyIn, mods: ui.Mods) { r.send(mut s, .Key { key, mods }) }
+
+fn Rig.click(mut r: Rig, mut s: App, id: ui.Id, dx: f32, dy: f32) {
+    let at = r.scene.rect_of(id) ?? ui.Rect.zero()
+    assert at.w > 0.0
+    r.send(mut s, .Move { x: at.x + dx, y: at.y + dy })
+    r.send(mut s, .Down { x: at.x + dx, y: at.y + dy })
+    r.send(mut s, .Up { x: at.x + dx, y: at.y + dy })
+}
+
+fn row(cells: [str]) -> Table {
+    let t = Table { rows: 1, tag: "SELECT 1" }
+    for i in 0..cells.len() {
+        t.cols.push(Column { name: ["id", "name", "note"][i].clone(), oid: 25, align: .Left })
+        t.push_cell(.Some(std.bytes.of_str(cells[i])))
+    }
+    t
+}
+
+fn connected() -> App {
+    let s = App.new()
+    let ix = s.add_server(Profile { name: "test" }, "")
+    s.servers[ix].version = "17.0"
+    s.selected = s.servers[ix].node
+    s
+}
+
+/// The SQL last queued for `slot`, removing everything queued.
+fn sent(mut s: App) -> str {
+    let last = ""
+    for x in std.mem.take(mut s.out) {
+        let (_, q) = x
+        if q.job is .Run { sql, .. } { last = sql.clone() }
+    }
+    last
+}
+
+/// Answers the active tab's pending request.
+fn reply(mut s: App, move a: Answer) {
+    let ix = s.active_ix() ?? 0
+    let (tab, id) = (s.tabs[ix].id, s.tabs[ix].busy)
+    assert id != 0
+    s.receive(.Done { tab, id, answer: move a })
+}
+
+fn data_tab() -> App {
+    let s = connected()
+    let ix = s.open_tab(.Data, "t", 0, "app", "") ?? 9
+    s.tabs[ix].data = .Some(DataView { name: "public.t", updatable: true })
+    s.reload(ix, "")
+    assert sent(mut s).contains("indisprimary")
+    reply(mut s, Answer { tables: [row(["id"])] })
+    assert sent(mut s) == "SELECT * FROM public.t\nORDER BY id\nLIMIT 100"
+    reply(mut s, Answer { tables: [row(["7", "Ada", ""])] })
+    s
+}
+
+test "ui: typing in the query tool, running it and undoing" {
+    let s = connected()
+    let r = Rig.new(s)
+    r.key(mut s, .Char { ch: 'e' }, ui.Mods { cmd: true })
+    assert s.tabs.len() == 1 && r.scene.focused() == page_id().child("editor")
+    r.send(mut s, .Commit { text: "SELECT" })
+    r.key(mut s, .Space, ui.Mods {})
+    r.send(mut s, .Commit { text: "1" })
+    assert s.tabs[0].ed.text == "SELECT 1"
+    r.key(mut s, .F { n: 5 }, ui.Mods {})
+    assert sent(mut s) == "SELECT 1"
+    assert s.tabs[0].busy != 0
+    reply(mut s, Answer { tables: [row(["1"])] })
+    r.scene.invalidate()
+    r.settle(s)
+    r.click(mut s, page_id().child("grid"), 80.0, 30.0)
+    r.key(mut s, .Char { ch: 'c' }, ui.Mods { cmd: true })
+    let copied = false
+    for op in s.ops { if op is .Copy { text } { copied = text == "1" } }
+    assert copied
+    r.click(mut s, page_id().child("editor"), 100.0, 5.0)
+    r.key(mut s, .Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert s.tabs[0].ed.text != "SELECT 1"
+}
+
+test "ui: a cell is edited with the mouse and keyboard and only its row is updated" {
+    let s = data_tab()
+    let r = Rig.new(s)
+    r.click(mut s, page_id().child("grid"), GUTTER + 60.0, HEAD_H + 5.0)
+    assert s.tabs[0].grid.col == 1
+    r.key(mut s, .Enter, ui.Mods {})
+    assert r.scene.focused() == page_id().child("grid").child("edit-layer").child("cell")
+    r.send(mut s, .Commit { text: "'x" })
+    r.key(mut s, .Enter, ui.Mods {})
+    let sql = sent(mut s)
+    assert sql.contains("UPDATE public.t SET name = 'Ada''x' WHERE id = '7' RETURNING 1")
+    assert sql.ends_with("LIMIT 100")
+}
+
+test "ui: dragging a header edge resizes that column" {
+    let s = data_tab()
+    let r = Rig.new(s)
+    let at = r.scene.rect_of(page_id().child("grid")) ?? ui.Rect.zero()
+    let cw = r.scene.rect_of(page_id().child("grid").child("cells").child("head").child("h").index(0)) ?? ui.Rect.zero()
+    assert cw.w > 0.0
+    let one = cw.w / s.tabs[0].grid.widths[0].to_f32()
+    let before = s.tabs[0].grid.widths[0]
+    let x = at.x + GUTTER + before.to_f32() * one - 1.0
+    r.send(mut s, .Move { x, y: at.y + 8.0 })
+    r.send(mut s, .Down { x, y: at.y + 8.0 })
+    r.send(mut s, .Move { x: x + 10.0 * one, y: at.y + 8.0 })
+    r.send(mut s, .Up { x: x + 10.0 * one, y: at.y + 8.0 })
+    assert s.tabs[0].grid.widths[0] >= before + 8 && s.sizing is .None
+    assert s.tabs[0].busy == 0
+}
+
+test "ui: escape abandons a cell and a dialog's Enter accepts it" {
+    let s = data_tab()
+    let r = Rig.new(s)
+    r.click(mut s, page_id().child("grid"), GUTTER + 60.0, HEAD_H + 5.0)
+    r.key(mut s, .Enter, ui.Mods {})
+    r.send(mut s, .Commit { text: "zzz" })
+    r.key(mut s, .Escape, ui.Mods {})
+    assert sent(mut s) == ""
+    update(mut s, .AskDeleteRow)
+    r.scene.invalidate()
+    r.settle(s)
+    r.key(mut s, .Enter, ui.Mods {})
+    assert sent(mut s).contains("DELETE FROM public.t WHERE id = '7' RETURNING 1")
+    assert s.dialog is .None
+}
+
+test "ui: Enter on a dialog's Cancel button cancels, and the menu closes on Escape" {
+    let s = data_tab()
+    update(mut s, .AskDeleteRow)
+    let r = Rig.new(s)
+    r.send(mut s, .Focus { id: root_id().child("dialog").child("card").child("buttons").child("cancel") })
+    r.key(mut s, .Enter, ui.Mods {})
+    assert s.dialog is .None && sent(mut s) == ""
+    update(mut s, .TreeMenu { row: 1, x: 10.0, y: 10.0 })
+    r.scene.invalidate()
+    r.settle(s)
+    assert s.menu is .Some(_)
+    r.key(mut s, .Escape, ui.Mods {})
+    assert s.menu is .None
+}
+
+test "ui: a password is typed without being shown" {
+    let s = connected()
+    s.dialog = .Password { server: 0, why: "no" }
+    s.focus = .Dialog
+    let r = Rig.new(s)
+    r.click(mut s, root_id().child("dialog").child("card").child("input"), 10.0, 10.0)
+    r.send(mut s, .Commit { text: "pä" })
+    r.send(mut s, .Commit { text: "q" })
+    r.key(mut s, .Backspace, ui.Mods {})
+    assert s.form.password == "pä"
+    r.key(mut s, .Backspace, ui.Mods {})
+    assert s.form.password == "p"
+    r.key(mut s, .Enter, ui.Mods {})
+    assert s.servers[0].password == "p" && s.dialog is .None && !sent(mut s).is_empty()
+}
+
+test "ui: every screen survives a tiny and a huge window" {
+    for size in [(300.0f32, 160.0f32), (3000.0, 2000.0)] {
+        for which in 0..4u64 {
+            let s = if which == 0 { data_tab() } else { connected() }
+            if which == 1 { update(mut s, .Act { action: .QueryTool }) }
+            if which == 2 { update(mut s, .Act { action: .AddServer }) }
+            let w = ui.Scene.open<Msg>(256, size.0, size.1)
+            let sh = ui.FakeShell {}
+            for _ in 0..2 { let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(s, mut v) }) }
+            assert w.rect_of(root_id()) is .Some(_)
+        }
+    }
+}
+
+test "typed values: empty is NULL, '' is empty, and quotes are escaped" {
+    let d = DataView { name: "t", keys: ["id"] }
+    let t = row(["1", "a", "b"])
+    assert insert_sql(d, t, [.None, .Some("O'Neil"), .Some("''")]) == "INSERT INTO t (name, note) VALUES ('O''Neil', '')"
+    assert insert_sql(d, t, [.None, .None, .None]) == "INSERT INTO t DEFAULT VALUES"
+    assert row_filter(d, t, 0) == .Some("id = '1'")
+    assert row_filter(DataView { name: "t" }, t, 0) is .None
+    assert row_filter(DataView { name: "t", keys: ["gone"] }, t, 0) is .None
+}
+
+test "a stale answer is ignored, and tabs stop at the last free session" {
+    let s = connected()
+    for _ in FIRST_TAB_SLOT..SLOTS { update(mut s, .Act { action: .QueryTool }) }
+    assert s.tabs.len() == SLOTS - FIRST_TAB_SLOT
+    update(mut s, .Act { action: .QueryTool })
+    assert s.tabs.len() == SLOTS - FIRST_TAB_SLOT && s.dialog is .Notice { .. }
+    let tab = s.tabs[0].id
+    s.receive(.Done { tab, id: 999, answer: Answer { tables: [row(["1"])] } })
+    assert s.tabs[0].tables.is_empty()
+}
+
+test "unsaved SQL asks before closing the tab or the program" {
+    let s = connected()
+    update(mut s, .Act { action: .QueryTool })
+    update(mut s, .Quit)
+    assert s.quit
+    s.quit = false
+    update(mut s, .Ed { op: .Type { text: "x" }, rows: 10, cols: 10 })
+    update(mut s, .Quit)
+    assert !s.quit && s.dialog is .Quit
+    update(mut s, .Dismiss)
+    let id = s.active
+    update(mut s, .CloseTab { tab: id })
+    assert s.tabs.len() == 1
+    update(mut s, .Accept)
+    assert s.tabs.is_empty() && s.active == 0
+}

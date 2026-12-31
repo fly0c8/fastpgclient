@@ -1,0 +1,26 @@
+/// A Linux eventfd that database workers write to and the UI loop polls, so a reply redraws the
+/// window at once instead of waiting for a timer.
+namespace fastpgclient
+
+@repr(C)
+pub struct WakeCount { value: u64 }
+
+pub shareable extern service WakeSys {
+    fn eventfd(initval: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd"
+    fn read(fd: i32, mut buf: WakeCount, count: u64) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, buf: WakeCount, count: u64) -> i64 fails { std.os.Errno } = "write"
+}
+
+/// EFD_NONBLOCK | EFD_CLOEXEC
+const WAKE_FLAGS: i32 = 0x80800
+
+pub fn wake_open() -> i32 needs { WakeSys } fails { std.os.Errno } { WakeSys.eventfd(0, WAKE_FLAGS)? }
+
+pub fn wake_signal(fd: i32) needs { WakeSys } {
+    let _ = WakeSys.write(fd, WakeCount { value: 1 }, 8) ?? 0
+}
+
+pub fn wake_clear(fd: i32) needs { WakeSys } {
+    let n = WakeCount { value: 0 }
+    let _ = WakeSys.read(fd, mut n, 8) ?? 0
+}

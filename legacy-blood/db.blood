@@ -1,0 +1,239 @@
+/// Database workers. Each worker owns at most one PostgreSQL session and serves one request
+/// channel; the UI thread never touches a socket.
+namespace fastpgclient
+
+/// Everything needed to open a session. Never shown or logged: it holds the password.
+@derive(Eq)
+pub struct Target {
+    host: str
+    port: u16
+    user: str
+    password: str
+    database: str
+    sslmode: pg.SslMode = .Prefer
+}
+
+pub enum Job {
+    /// Run `sql` (one or more statements) on the worker's session for `target`.
+    Run { target: Target, sql: str }
+    /// Ask the server to cancel what backend `pid` is running.
+    Cancel { target: Target, pid: u32 }
+    /// Drop the worker's session.
+    Close
+}
+
+pub struct Request {
+    tab: u64
+    id: u64
+    job: Job
+}
+
+@derive(Copy, Eq)
+pub enum Align { Left, Right }
+
+pub struct Column {
+    name: str
+    oid: u32
+    align: Align
+}
+
+/// One result set. Cell text sits in a single buffer (`bytes`, cut at `ends`) rather than one
+/// allocation per cell.
+pub struct Table {
+    cols: Vec<Column> = []
+    bytes: Vec<u8> = []
+    ends: Vec<u64> = []
+    nulls: Vec<bool> = []
+    rows: u64 = 0
+    tag: str = ""
+}
+
+pub struct Fault {
+    message: str
+    detail: str = ""
+    hint: str = ""
+    code: str = ""
+    /// 1-based character position in the submitted SQL, or 0.
+    position: u32 = 0
+}
+
+pub struct Answer {
+    tables: Vec<Table> = []
+    fault: Option<Fault> = .None
+    notices: Vec<str> = []
+    elapsed_ns: u64 = 0
+    in_tx: bool = false
+    version: str = ""
+}
+
+pub enum Reply {
+    /// The session is open and the statement is about to run.
+    Started { tab: u64, id: u64, pid: u32 }
+    Done { tab: u64, id: u64, answer: Answer }
+}
+
+pub fn Table.cell(t: Table, row: u64, col: u64) -> [u8] {
+    let i = row * t.cols.len() + col
+    let from = if i == 0 { 0 } else { t.ends[i - 1] }
+    t.bytes.view_of()[from..t.ends[i]]
+}
+
+pub fn Table.is_null(t: Table, row: u64, col: u64) -> bool { t.nulls[row * t.cols.len() + col] }
+
+/// Cell text; `""` for NULL. `table_from` made sure the bytes are UTF-8.
+pub fn Table.text(t: Table, row: u64, col: u64) -> str { std.text.from_utf8_lossy(t.cell(row, col)) }
+
+pub fn Table.push_cell(mut t: Table, value: Option<[u8]>) {
+    match value {
+        .Some(b) => {
+            if std.bytes.is_valid_utf8(b) { t.bytes.push_bytes(b) } else { t.bytes.push_bytes(std.text.from_utf8_lossy(b)) }
+            t.nulls.push(false)
+        }
+        .None => t.nulls.push(true)
+    }
+    t.ends.push(t.bytes.len())
+}
+
+fn align_of(oid: u32) -> Align {
+    if oid == pg.INT2 || oid == pg.INT4 || oid == pg.INT8 || oid == pg.FLOAT4 || oid == pg.FLOAT8
+        || oid == pg.NUMERIC || oid == pg.OID { .Right } else { .Left }
+}
+
+fn table_from(q: pg.QueryResult) -> Table {
+    let t = Table { rows: q.rows.len(), tag: q.command_tag.clone() }
+    for f in q.fields {
+        t.cols.push(Column { name: f.name.clone(), oid: f.type_oid, align: align_of(f.type_oid) })
+    }
+    t.ends.reserve(q.rows.len() * q.fields.len())
+    t.nulls.reserve(q.rows.len() * q.fields.len())
+    for row in q.rows {
+        for c in row {
+            match c {
+                .Some(b) => t.push_cell(.Some(b.view_of()))
+                .None => t.push_cell(.None)
+            }
+        }
+    }
+    t
+}
+
+pub fn fault_of(e: pg.Error) -> Fault {
+    match e {
+        .Server(s) => Fault {
+            message: "${s.severity}: ${s.message}"
+            detail: s.detail.clone()
+            hint: s.hint.clone()
+            code: s.code.clone()
+            position: s.position
+        }
+        .Config(m) => Fault { message: "Configuration: $m" }
+        .Io(m) => Fault { message: "Connection: $m" }
+        .Protocol(m) => Fault { message: "Protocol: $m" }
+        .Auth(m) => Fault { message: "Authentication: $m" }
+        .Tls(m) => Fault { message: "TLS: $m" }
+        .Codec(m) => Fault { message: "Decoding: $m" }
+        .Unsupported(m) => Fault { message: "Not supported: $m" }
+        .Closed => Fault { message: "The connection is closed" }
+    }
+}
+
+/// The message as pgAdmin's Messages pane shows it.
+pub fn Fault.show_text(f: Fault) -> str {
+    let s = f.message.clone()
+    if !f.code.is_empty() { s.push("\nSQL state: "); s.push(f.code) }
+    if !f.detail.is_empty() { s.push("\nDetail: "); s.push(f.detail) }
+    if !f.hint.is_empty() { s.push("\nHint: "); s.push(f.hint) }
+    if f.position > 0 { s.push("\nCharacter: "); s.push_u64(f.position.to_u64()) }
+    s
+}
+
+fn open_session(t: Target) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { pg.Error }
+{
+    pg.connect(pg.Config {
+        host: t.host.clone()
+        port: t.port
+        user: t.user.clone()
+        password: t.password.clone()
+        database: t.database.clone()
+        sslmode: t.sslmode
+        application_name: "FastPgClient"
+        options: "-c client_encoding=UTF8"
+    })?
+}
+
+
+/// Puts `next` in the slot and closes whatever session was there.
+fn set_session(mut slot: Option<pg.Conn>, move next: Option<pg.Conn>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let old = std.mem.replace(mut slot, move next)
+    match move old {
+        .Some(c) => c.close()
+        .None => {}
+    }
+}
+
+fn run_sql(mut c: pg.Conn, sql: str, mut answer: Answer) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    try {
+        let results = c.simple_query(sql)?
+        for q in results { answer.tables.push(table_from(q)) }
+    } catch { e => { answer.fault = .Some(fault_of(e)) } }
+    for n in c.drain_notices() { answer.notices.push("${n.severity}: ${n.message}") }
+    answer.in_tx = !(c.tx_status() is .Idle)
+    answer.version = c.server_param("server_version") ?? ""
+}
+
+/// Serves `inbox` until it closes.
+pub fn work(inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Reply>, wake: i32)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, WakeSys }
+{
+    let slot: Option<pg.Conn> = .None
+    let current: Option<Target> = .None
+    while true {
+        let req = try { inbox.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        let Request { tab, id, job } = move req
+        match move job {
+            .Close => { set_session(mut slot, .None); current = .None }
+            .Cancel { target, pid } => {
+                // Best effort: if it fails, the statement simply runs on.
+                let _ = try {
+                    let c = open_session(target)?
+                    defer c.close()
+                    let _ = c.simple_query("SELECT pg_cancel_backend($pid)")?
+                    true
+                } catch { _ => false }
+            }
+            .Run { target, sql } => {
+                let began = std.sys.Clock.now()
+                let same = if current is .Some(cur) { cur == target } else { false }
+                let dead = if slot is .Some(c) { c.is_closed() } else { true }
+                if !same || dead { set_session(mut slot, .None); current = .None }
+                let answer = Answer {}
+                if slot is .None {
+                    try {
+                        set_session(mut slot, .Some(open_session(target)?))
+                        current = .Some(move target)
+                    } catch { e => { answer.fault = .Some(fault_of(e)) } }
+                }
+                // A session can't be changed inside its Option: take it out and put it back.
+                let taken = std.mem.replace(mut slot, .None)
+                match move taken {
+                    .Some(c) => {
+                        let _ = outbox.send(.Started { tab, id, pid: c.backend_pid() })
+                        wake_signal(wake)
+                        run_sql(mut c, sql, mut answer)
+                        set_session(mut slot, .Some(move c))
+                    }
+                    .None => {}
+                }
+                answer.elapsed_ns = std.sys.Clock.now() - began
+                let _ = outbox.send(.Done { tab, id, answer: move answer })
+                wake_signal(wake)
+            }
+        }
+    }
+    match move slot {
+        .Some(c) => c.close()
+        .None => {}
+    }
+}

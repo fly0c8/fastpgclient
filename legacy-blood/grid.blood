@@ -1,0 +1,210 @@
+/// Result-grid behaviour: column widths, cell cursor, scrolling, copying and CSV.
+namespace fastpgclient
+
+/// Where the grid is scrolled and what is selected. Horizontal units are character cells.
+@derive(std.Default)
+pub struct Grid {
+    widths: Vec<u64> = []
+    top: u64 = 0
+    left: u64 = 0
+    row: u64 = 0
+    col: u64 = 0
+    anchor_row: u64 = 0
+    anchor_col: u64 = 0
+}
+
+const MIN_COL: u64 = 5
+const MAX_COL: u64 = 48
+
+/// Sizes columns from their names and first rows, and number columns from every row: a number
+/// that is cut off reads as a different one.
+pub fn Grid.fit(t: Table) -> Grid {
+    let g = Grid {}
+    for c in 0..t.cols.len() {
+        let w = std.text.char_count(t.cols[c].name) + 1
+        for r in 0..if t.cols[c].align is .Right { t.rows } else { std.num.min(t.rows, 200) } {
+            let n = if t.is_null(r, c) { 6 } else { std.num.min(t.cell(r, c).len(), 200) }
+            w = std.num.max(w, n)
+        }
+        g.widths.push(std.num.clamp(w + 2, MIN_COL, MAX_COL))
+    }
+    g
+}
+
+pub fn Grid.total(g: Grid) -> u64 {
+    let n = 0
+    for w in g.widths { n += w }
+    n
+}
+
+pub fn Grid.x_of(g: Grid, col: u64) -> u64 {
+    let n = 0
+    for c in 0..std.num.min(col, g.widths.len()) { n += g.widths[c] }
+    n
+}
+
+/// The column under character `x` of the unscrolled grid.
+pub fn Grid.col_at(g: Grid, x: u64) -> u64 {
+    let at = 0
+    for c in 0..g.widths.len() {
+        at += g.widths[c]
+        if x < at { return c }
+    }
+    g.widths.len().saturating_sub(1)
+}
+
+/// The column whose right edge is within a character of `x`, if any.
+pub fn Grid.edge_at(g: Grid, x: u64) -> Option<u64> {
+    let at = 0
+    for c in 0..g.widths.len() {
+        at += g.widths[c]
+        if x + 1 >= at && x <= at { return .Some(c) }
+    }
+    .None
+}
+
+/// Moves the right edge of `col` to character `x`.
+pub fn Grid.resize(mut g: Grid, col: u64, x: u64) {
+    if col < g.widths.len() { g.widths[col] = std.num.clamp(x.saturating_sub(g.x_of(col)), 3, 2000) }
+}
+
+pub fn Grid.select(mut g: Grid, row: u64, col: u64, extend: bool) {
+    g.row = row
+    g.col = col
+    if !extend { g.anchor_row = row; g.anchor_col = col }
+}
+
+pub fn Grid.has(g: Grid, row: u64, col: u64) -> bool {
+    row >= std.num.min(g.row, g.anchor_row) && row <= std.num.max(g.row, g.anchor_row)
+        && col >= std.num.min(g.col, g.anchor_col) && col <= std.num.max(g.col, g.anchor_col)
+}
+
+pub fn Grid.reveal(mut g: Grid, rows: u64, chars: u64) {
+    if g.row < g.top { g.top = g.row }
+    if rows > 0 && g.row >= g.top + rows { g.top = g.row + 1 - rows }
+    if g.widths.is_empty() { return }
+    let x = g.x_of(g.col)
+    let w = g.widths[g.col]
+    if x < g.left { g.left = x }
+    if x + w > g.left + chars { g.left = std.num.min(x, (x + w).saturating_sub(chars)) }
+}
+
+/// Keeps the scroll position inside `count` rows.
+pub fn Grid.clamp_scroll(mut g: Grid, count: u64, rows: u64, chars: u64) {
+    g.top = std.num.min(g.top, count.saturating_sub(rows))
+    g.left = std.num.min(g.left, g.total().saturating_sub(chars))
+}
+
+/// `n` moved by `by` and kept in `0..limit`.
+pub fn shift(n: u64, by: i64, limit: u64) -> u64 {
+    if limit == 0 { return 0 }
+    let v = n.to_i64() + by
+    if v < 0 { 0 } else { std.num.min(v.to_u64(), limit - 1) }
+}
+
+/// The selected block as tab-separated text, ready for a spreadsheet.
+pub fn Grid.selection_text(g: Grid, t: Table) -> str {
+    if t.rows == 0 || t.cols.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    let (r0, r1) = (std.num.min(g.row, g.anchor_row), std.num.min(std.num.max(g.row, g.anchor_row), t.rows - 1))
+    let (c0, c1) = (std.num.min(g.col, g.anchor_col), std.num.min(std.num.max(g.col, g.anchor_col), t.cols.len() - 1))
+    if r0 > r1 || c0 > c1 { return "" }
+    let single = r0 == r1 && c0 == c1
+    for r in r0..=r1 {
+        if r > r0 { out.push_byte('\n') }
+        for c in c0..=c1 {
+            if c > c0 { out.push_byte('\t') }
+            let b = t.cell(r, c)
+            let tricky = std.bytes.find_byte(b, 0, b.len(), '\t') < b.len() || std.bytes.find_byte(b, 0, b.len(), '\n') < b.len()
+            if !single && tricky { push_quoted(mut out, b) } else { out.push_bytes(b) }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn push_quoted(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_byte('"')
+    for i in 0..b.len() {
+        if b[i] == '"' { out.push_byte('"') }
+        out.push_byte(b[i])
+    }
+    out.push_byte('"')
+}
+
+/// RFC 4180 CSV with a header. NULL is an empty field and an empty string is `""`, as COPY does.
+pub fn Table.to_csv(t: Table) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for c in 0..t.cols.len() {
+        if c > 0 { out.push_byte(',') }
+        push_csv(mut out, std.bytes.of_str(t.cols[c].name))
+    }
+    out.push_str("\r\n")
+    for r in 0..t.rows {
+        for c in 0..t.cols.len() {
+            if c > 0 { out.push_byte(',') }
+            if !t.is_null(r, c) { push_csv(mut out, t.cell(r, c)) }
+        }
+        out.push_str("\r\n")
+    }
+    out.into_vec()
+}
+
+fn push_csv(mut out: std.bytes.Bytes, b: [u8]) {
+    let quote = b.len() == 0
+    for i in 0..b.len() {
+        if b[i] == '"' || b[i] == ',' || b[i] == '\n' || b[i] == '\r' { quote = true; break }
+    }
+    if quote { push_quoted(mut out, b) } else { out.push_bytes(b) }
+}
+
+fn small() -> Table {
+    let t = Table { rows: 2 }
+    t.cols.push(Column { name: "id", oid: 23, align: .Right })
+    t.cols.push(Column { name: "a,b", oid: 25, align: .Left })
+    t.push_cell(.Some(std.bytes.of_str("1")))
+    t.push_cell(.Some(std.bytes.of_str("say \"hi\"\tnow")))
+    t.push_cell(.None)
+    t.push_cell(.Some(std.bytes.of_str("")))
+    t
+}
+
+test "csv quotes specials and keeps NULL apart from empty" {
+    assert std.text.from_utf8_lossy(small().to_csv()) == "id,\"a,b\"\r\n1,\"say \"\"hi\"\"\tnow\"\r\n,\"\"\r\n"
+}
+
+test "copy takes one raw cell or a quoted block" {
+    let t = small()
+    let g = Grid.fit(t)
+    g.select(0, 1, false)
+    assert g.selection_text(t) == "say \"hi\"\tnow"
+    g.select(1, 0, true)
+    assert g.selection_text(t) == "1\t\"say \"\"hi\"\"\tnow\"\n\t"
+}
+
+test "a column's edge can be found and dragged, and long numbers fit" {
+    let g = Grid { widths: [10, 10] }
+    assert g.edge_at(5) is .None && g.edge_at(9) == .Some(0) && g.edge_at(20) == .Some(1)
+    g.resize(1, 45)
+    assert g.widths == [10, 35]
+    g.resize(1, 0)
+    assert g.widths == [10, 3]
+    let t = Table {}
+    t.cols.push(Column { name: "n", oid: 23, align: .Right })
+    for r in 0..300u64 { t.push_cell(.Some(std.bytes.of_str(if r == 299 { "123456789" } else { "1" }))); t.rows += 1 }
+    assert Grid.fit(t).widths == [11]
+}
+
+test "revealing a cell scrolls no further than needed" {
+    let g = Grid { widths: [10, 10, 10] }
+    g.select(30, 2, false)
+    g.reveal(10, 15)
+    assert g.top == 21 && g.left == 15
+    g.select(0, 0, false)
+    g.reveal(10, 15)
+    assert g.top == 0 && g.left == 0
+    assert g.col_at(9) == 0 && g.col_at(10) == 1 && g.col_at(999) == 2
+    assert shift(0, -5, 10) == 0 && shift(8, 5, 10) == 9
+}
+
+/// Height of one row in the tree, the editor and grids.
+pub const ROW_H: f32 = 20.0

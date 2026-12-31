@@ -1,0 +1,1005 @@
+/// Draws the window. Everything is laid out from the window size and `ROW_H`, and long lists only
+/// declare the rows on screen.
+namespace fastpgclient
+
+pub struct Look {
+    bg: ui.Color
+    panel: ui.Color
+    bar: ui.Color
+    line: ui.Color
+    text: ui.Color
+    dim: ui.Color
+    accent: ui.Color
+    on_accent: ui.Color
+    pick: ui.Color
+    hover: ui.Color
+    stripe: ui.Color
+    danger: ui.Color
+    keyword: ui.Color
+    string: ui.Color
+    comment: ui.Color
+    number: ui.Color
+    /// Width of one character in the monospaced face.
+    cw: f32
+}
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+pub fn Look.of(light: bool, cw: f32) -> Look {
+    if light {
+        Look {
+            bg: rgb(0xffffff), panel: rgb(0xf7f8fa), bar: rgb(0xeceff3), line: rgb(0xd3d8df), text: rgb(0x1d2430)
+            dim: rgb(0x69738a), accent: rgb(0x2563a8), on_accent: rgb(0xffffff), pick: rgb(0xcfe1f7), hover: rgb(0xe2e8f0)
+            stripe: rgb(0xf6f8fb), danger: rgb(0xb3261e), keyword: rgb(0x1f4fbf), string: rgb(0x9a3412)
+            comment: rgb(0x5b7553), number: rgb(0x0f766e), cw
+        }
+    } else {
+        Look {
+            bg: rgb(0x1b1e24), panel: rgb(0x20242b), bar: rgb(0x282d36), line: rgb(0x3a414d), text: rgb(0xe3e7ee)
+            dim: rgb(0x97a1b3), accent: rgb(0x5b9dea), on_accent: rgb(0x10151c), pick: rgb(0x2d4665), hover: rgb(0x323945)
+            stripe: rgb(0x1f232a), danger: rgb(0xff8a80), keyword: rgb(0x82aaff), string: rgb(0xe5a07b)
+            comment: rgb(0x8fae85), number: rgb(0x7fd1c3), cw
+        }
+    }
+}
+
+const BAR_H: f32 = 40.0
+const TABS_H: f32 = 32.0
+const STATUS_H: f32 = 24.0
+const GUTTER: f32 = 56.0
+const SCROLL_W: f32 = 12.0
+const HEAD_H: f32 = 24.0
+
+fn ui_font() -> ui.Font { ui.Font.sized(13.0, ui.FACE_REGULAR) }
+fn bold_font() -> ui.Font { ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }
+fn small_font() -> ui.Font { ui.Font.sized(12.0, ui.FACE_REGULAR) }
+fn mono_font() -> ui.Font { ui.Font.sized(13.0, ui.FACE_MONO) }
+
+fn fixed(pt: f32) -> ui.Sizing { ui.Sizing.Fixed { pt: std.num.max<f32>(pt, 0.0) } }
+
+/// How many whole units of `each` fit.
+fn fit_count(space: f32, each: f32) -> u64 { if space <= 0.0 { 0 } else { (space / each).to_u64() } }
+
+fn ink(mut v: ui.View<Msg>, color: ui.Color, font: ui.Font) -> ui.StyleId { v.style(ui.Style { color: .Some(color), font }) }
+
+fn fill(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId { v.style(ui.Style { bg: .Some(color) }) }
+
+/// A one-point separator.
+fn rule_h(mut v: ui.View<Msg>, key: str, k: Look) { let st = fill(mut v, k.line); v.rect(key, ui.Box { h: fixed(1.0), style: st }) }
+
+// Keyboard targets; these paths must match the nesting below.
+fn root_id() -> ui.Id { ui.key("root") }
+fn page_id() -> ui.Id { root_id().child("body").child("main").child("page") }
+pub fn Focus.id(f: Focus) -> Option<ui.Id> {
+    match f {
+        .None => .None
+        .Tree => .Some(root_id().child("body").child("tree"))
+        .Editor => .Some(page_id().child("editor"))
+        .Grid => .Some(page_id().child("grid"))
+        .Cell => .Some(page_id().child("grid").child("edit-layer").child("cell"))
+        .Dialog => .Some(root_id().child("dialog").child("card").child("input"))
+    }
+}
+
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let (w, h) = (v.width(), v.height())
+    let cw = v.measure_text("0000000000", mono_font()) / 10.0
+    let k = Look.of(s.light, if cw > 1.0 { cw } else { 8.0 })
+    let root = v.style(ui.Style { bg: .Some(k.bg), color: .Some(k.text), font: ui_font(), snap_children: true })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.col("frame", ui.Box { h: .Fill, w: .Fill }) { mut v => draw_toolbar(s, mut v, k) }
+        let body_h = h - BAR_H - STATUS_H
+        v.row("body", ui.Box { h: .Fill, pad: ui.Insets { top: BAR_H, bottom: STATUS_H } }) { mut v =>
+            draw_tree(s, mut v, k, s.tree_w, body_h)
+            splitter(mut v, "tree-split", k, true, body_h) { ev => .Some(Msg.TreeWidth { w: ev.x }) }
+            v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_tabs(s, mut v, k, w - s.tree_w - 5.0)
+                v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    let (pw, ph) = (w - s.tree_w - 5.0, body_h - TABS_H)
+                    match s.active_ix() {
+                        .Some(ix) => match s.tabs[ix].kind {
+                            .Query => draw_query(s, s.tabs[ix], mut v, k, pw, ph)
+                            .Data => draw_data(s, s.tabs[ix], mut v, k, pw, ph)
+                        }
+                        .None => draw_browser(s, mut v, k, pw, ph)
+                    }
+                }
+            }
+        }
+        v.col("foot", ui.Box { h: .Fill, justify: .End }) { mut v => draw_status(s, mut v, k) }
+        if s.menu is .Some(m) { draw_menu(s, m, mut v, k, w, h) }
+        draw_dialog(s, mut v, k)
+    }
+    keys(s, mut v)
+}
+
+fn keys(s: App, mut v: ui.View<Msg>) {
+    let ctrl = ui.Mods { cmd: true }
+    v.key(ui.KeyIn.F { n: 5 }, ui.Mods {}, if s.active == 0 { Msg.Act { action: .Refresh } } else { Msg.Run })
+    v.key(ui.KeyIn.F { n: 7 }, ui.Mods {}, .Explain { analyze: false })
+    v.key(ui.KeyIn.F { n: 7 }, ui.Mods { shift: true }, .Explain { analyze: true })
+    v.key(ui.KeyIn.Char { ch: 'e' }, ctrl, .Act { action: .QueryTool })
+    v.key(ui.KeyIn.Char { ch: 'w' }, ctrl, .CloseTab { tab: s.active })
+    v.key(ui.KeyIn.Char { ch: 'o' }, ctrl, .AskFile { use: .Open })
+    v.key(ui.KeyIn.Char { ch: 's' }, ctrl, .AskFile { use: .Save })
+}
+
+// ---- small controls --------------------------------------------------------------------------
+
+/// A flat toolbar button; `on: false` greys it out and drops the message.
+fn tool(mut v: ui.View<Msg>, key: str, label: str, on: bool, k: Look, move msg: Msg) {
+    if on {
+        let st = v.style(ui.Style {
+            pad: ui.Insets.xy(9.0, 5.0), radius: 4.0, color: .Some(k.text), font: ui_font(), bg: .Some(k.bar)
+            hover_bg: .Some(k.hover), pressed_bg: .Some(k.pick)
+        })
+        v.button_box(key, label, .Hug, fixed(26.0), st, move msg)
+    } else {
+        let st = v.style(ui.Style { pad: ui.Insets.xy(9.0, 5.0), color: .Some(k.dim.with_alpha(0.55)), font: ui_font() })
+        v.text_box(key, label, .Hug, fixed(26.0), st)
+    }
+}
+
+fn push_button(mut v: ui.View<Msg>, key: str, label: str, primary: bool, danger: bool, k: Look, move msg: Msg) {
+    let back = if danger { k.danger } else if primary { k.accent } else { k.bar }
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(16.0, 6.0), radius: 5.0, font: ui_font(), bg: .Some(back)
+        color: .Some(if primary || danger { k.on_accent } else { k.text })
+        hover_bg: .Some(ui.Color.over_srgb(back, k.text, 0.12)), border_w: 1.0, border: .Some(if primary || danger { back } else { k.line })
+    })
+    v.button_box(key, label, .Hug, fixed(30.0), st, move msg)
+}
+
+fn divider_v(mut v: ui.View<Msg>, key: str, k: Look) {
+    let st = fill(mut v, k.line)
+    v.rect(key, ui.Box { w: fixed(1.0), h: fixed(18.0), style: st })
+}
+
+/// A drag handle. `long` is its length; events carry window coordinates.
+@inline
+fn splitter(mut v: ui.View<Msg>, key: str, k: Look, vertical: bool, long: f32, send: |ui.DragEvent| -> Option<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(k.bar), hover_bg: .Some(k.pick) })
+    v.rect(key, if vertical { ui.Box { w: fixed(5.0), h: fixed(long), style: st } } else { ui.Box { w: fixed(long), h: fixed(5.0), style: st } })
+    v.on_drag(send)
+}
+
+/// Thumb offset and length for a track `len` long.
+fn thumb(len: f32, first: u64, shown: u64, total: u64) -> (f32, f32) {
+    if total <= shown || total == 0 { return (0.0, 0.0) }
+    let size = std.num.max<f32>(len * shown.to_f32() / total.to_f32(), 24.0)
+    ((len - size) * std.num.min<f32>(first.to_f32() / (total - shown).to_f32(), 1.0), size)
+}
+
+/// The first item for a pointer at `at` on a track `len` long, centring the thumb on it.
+fn track_to(at: f32, len: f32, shown: u64, total: u64) -> u64 {
+    let (_, size) = thumb(len, 0, shown, total)
+    if len <= size || total <= shown { return 0 }
+    let r = std.num.clamp<f32>((at - size / 2.0) / (len - size), 0.0, 1.0)
+    std.f32.round(r * (total - shown).to_f32()).to_u64()
+}
+
+@inline
+fn vbar(mut v: ui.View<Msg>, key: str, k: Look, len: f32, first: u64, shown: u64, total: u64, send: |u64| -> Msg) {
+    let (at, size) = thumb(len, first, shown, total)
+    let track = fill(mut v, k.panel)
+    let knob = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(k.panel, k.dim, 0.45)), radius: 4.0 })
+    v.col(key, ui.Box { w: fixed(SCROLL_W), h: fixed(len), style: track, pad: ui.Insets { top: at, left: 2.0, right: 2.0 } }) { mut v =>
+        if size > 0.0 { v.rect("knob", ui.Box { h: fixed(size), style: knob }) }
+    }
+    v.on_drag { ev => if ev.kind is .Start | .Move { .Some(send(track_to(ev.y - ev.rect.y, len, shown, total))) } else { .None } }
+}
+
+@inline
+fn hbar(mut v: ui.View<Msg>, key: str, k: Look, len: f32, first: u64, shown: u64, total: u64, send: |u64| -> Msg) {
+    let (at, size) = thumb(len, first, shown, total)
+    let track = fill(mut v, k.panel)
+    let knob = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(k.panel, k.dim, 0.45)), radius: 4.0 })
+    v.row(key, ui.Box { w: fixed(len), h: fixed(SCROLL_W), style: track, pad: ui.Insets { left: at, top: 2.0, bottom: 2.0 } }) { mut v =>
+        if size > 0.0 { v.rect("knob", ui.Box { w: fixed(size), h: .Fill, style: knob }) }
+    }
+    v.on_drag { ev => if ev.kind is .Start | .Move { .Some(send(track_to(ev.x - ev.rect.x, len, shown, total))) } else { .None } }
+}
+
+// ---- frame ----------------------------------------------------------------------------------
+
+fn draw_toolbar(s: App, mut v: ui.View<Msg>, k: Look) {
+    let n = s.tree.nodes[s.selected]
+    let real = s.selected != 0 && !n.folder
+    let rel = real && n.kind is .Table | .View | .MatView
+    let acts = s.actions(s.selected)
+    let st = fill(mut v, k.bar)
+    v.row("tools", ui.Box { h: fixed(BAR_H - 1.0), align: .Center, gap: 2.0, style: st, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        tool(mut v, "add", "Add Server", true, k, .Act { action: .AddServer })
+        tool(mut v, "refresh", "Refresh", s.selected != 0, k, .Act { action: .Refresh })
+        divider_v(mut v, "d1", k)
+        tool(mut v, "sql", "Query Tool", s.selected != 0, k, .Act { action: .QueryTool })
+        tool(mut v, "data", "View Data", rel, k, .Act { action: .View100 })
+        divider_v(mut v, "d2", k)
+        tool(mut v, "new", "New Object", acts.contains(.Create), k, .Act { action: .Create })
+        tool(mut v, "drop", "Drop", acts.contains(.Drop), k, .Act { action: .Drop })
+        tool(mut v, "vacuum", "Maintenance", acts.contains(.Maintain), k, .Act { action: .Maintain })
+        v.space()
+        tool(mut v, "theme", if s.light { "Dark" } else { "Light" }, true, k, .Theme)
+        tool(mut v, "about", "Help", true, k, .About)
+    }
+    rule_h(mut v, "tools-line", k)
+}
+
+fn draw_status(s: App, mut v: ui.View<Msg>, k: Look) {
+    let st = fill(mut v, k.bar)
+    let text = ink(mut v, k.dim, small_font())
+    v.row("status", ui.Box { h: fixed(STATUS_H), align: .Center, gap: 16.0, style: st, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.text("msg", clip_text(s.status, 140), text)
+        v.space()
+        if s.active_ix() is .Some(ix) {
+            let t = s.tabs[ix]
+            if t.in_tx { let warn = ink(mut v, k.danger, small_font()); v.text("tx", "Transaction open", warn) }
+            if t.kind is .Query {
+                let line = t.ed.line_at(t.ed.caret)
+                v.text("caret", "Ln ${line + 1}, Col ${t.ed.col_at(t.ed.caret) + 1}", text)
+            }
+            if t.busy != 0 { v.text("time", show_ms(s.now_ns.saturating_sub(t.began_ns)), text) }
+            else if t.elapsed_ns > 0 { v.text("time", show_ms(t.elapsed_ns), text) }
+        }
+        let at = if s.active_ix() is .Some(ix) { s.tabs[ix].server } else { s.tree.nodes[s.selected].server }
+        if at < s.servers.len() && (s.selected != 0 || s.active != 0) && !s.servers[at].version.is_empty() {
+            let p = s.servers[at].profile
+            v.text("server", "${p.user}@${p.host}:${p.port} - PostgreSQL ${s.servers[at].version}", text)
+        }
+    }
+}
+
+/// `t` on one line, at most `max` characters.
+fn clip_text(t: str, max: u64) -> str { cell_text(std.bytes.of_str(t), 0, max) }
+
+fn draw_tabs(s: App, mut v: ui.View<Msg>, k: Look, w: f32) {
+    let st = v.style(ui.Style { bg: .Some(k.bar), clip_children: true })
+    v.row("tabs", ui.Box { h: fixed(TABS_H - 1.0), align: .End, gap: 2.0, style: st, pad: ui.Insets { left: 6.0 } }) { mut v =>
+        tab_chip(mut v, 0, "Object Browser", s.active == 0, false, k)
+        // Shrink captions rather than run off the edge.
+        let room = fit_count(w - 140.0, 7.5) / std.num.max(s.tabs.len(), 1)
+        for t in s.tabs {
+            let star = if t.kind is .Query && t.ed.rev != t.ed.saved_rev { "*" } else { "" }
+            tab_chip(mut v, t.id, "${clip_text(t.title, std.num.clamp(room.saturating_sub(7), 4, 28))}$star", s.active == t.id, t.busy != 0, k)
+        }
+    }
+    rule_h(mut v, "tabs-line", k)
+}
+
+fn tab_chip(mut v: ui.View<Msg>, id: u64, title: str, on: bool, busy: bool, k: Look) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { k.bg } else { k.bar }), hover_bg: .Some(if on { k.bg } else { k.hover })
+        radii: .Some(ui.CornerRadii { tl: 5.0, tr: 5.0, br: 0.0, bl: 0.0 })
+    })
+    let text = ink(mut v, if on { k.text } else { k.dim }, ui_font())
+    v.row_ix(id, ui.Box { w: .Hug, h: fixed(27.0), align: .Center, gap: 8.0, style: st, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.on_click(.Show { tab: id })
+        if busy { let dot = v.style(ui.Style { bg: .Some(k.accent), radius: 4.0 }); v.rect("dot", ui.Box { w: fixed(8.0), h: fixed(8.0), style: dot }) }
+        v.text("title", title, text)
+        if id != 0 {
+            let x = v.style(ui.Style { color: .Some(k.dim), font: ui_font(), radius: 3.0, hover_bg: .Some(k.pick), pad: ui.Insets.xy(4.0, 0.0), bg: .Some(ui.Color.clear()) })
+            v.button_box("close", "×", .Hug, fixed(18.0), x, .CloseTab { tab: id })
+        }
+    }
+}
+
+// ---- object browser -------------------------------------------------------------------------
+
+/// A letter and colour standing in for pgAdmin's icons.
+fn badge(k: Kind) -> (str, u32) {
+    match k {
+        .Server => ("S", 0x4b6b8a)
+        .Database => ("D", 0xb7791f)
+        .Schema => ("N", 0x7c5cbf)
+        .Table => ("T", 0x2563a8)
+        .View => ("V", 0x0f766e)
+        .MatView => ("M", 0x0f766e)
+        .Sequence => ("#", 0x9a3412)
+        .Function => ("F", 0x3f7d3a)
+        .Type => ("Y", 0x8a4b7a)
+        .Column => ("C", 0x5f6b7d)
+        .Constraint => ("K", 0xa8452f)
+        .Index => ("I", 0x3d7f9c)
+        .Trigger => ("!", 0xa16207)
+        .Extension => ("E", 0x5c7a29)
+        .Role => ("R", 0x8b3f5e)
+        .Tablespace => ("P", 0x57606f)
+    }
+}
+
+fn draw_tree(s: App, mut v: ui.View<Msg>, k: Look, w: f32, h: f32) {
+    let rows = fit_count(h, ROW_H)
+    let st = v.style(ui.Style { bg: .Some(k.panel), clip_children: true })
+    v.row("tree", ui.Box { w: fixed(w), h: fixed(h), style: st }) { mut v =>
+        v.col("rows", ui.Box { w: fixed(w - SCROLL_W), h: .Fill }) { mut v =>
+            let twist = ink(mut v, k.dim, small_font())
+            let name = ink(mut v, k.text, ui_font())
+            let detail = ink(mut v, k.dim, small_font())
+            let plain = v.style(ui.Style { hover_bg: .Some(k.hover), bg: .Some(k.panel) })
+            let picked = fill(mut v, k.pick)
+            for i in s.tree_top..std.num.min(s.tree_top + rows + 1, s.tree.rows.len()) {
+                let (id, depth) = s.tree.rows[i]
+                let n = s.tree.nodes[id]
+                v.row_ix(i - s.tree_top, ui.Box {
+                    h: fixed(ROW_H), align: .Center, gap: 5.0, style: if id == s.selected { picked } else { plain }
+                    pad: ui.Insets { left: 6.0 + depth.to_f32() * 15.0 }
+                }) { mut v =>
+                    let mark = if n.load is .Busy { "…" } else if !n.has_kids() { "" } else if n.open { "▾" } else { "▸" }
+                    v.text_box("twist", mark, fixed(11.0), .Hug, twist)
+                    let (letter, color) = badge(n.kind)
+                    let off = n.kind is .Server && !n.folder && s.servers[n.server].version.is_empty()
+                    let tone = if off { k.dim } else { rgb(color) }
+                    let chip = v.style(ui.Style { bg: .Some(if n.folder { tone.with_alpha(0.55) } else { tone }), radius: 3.0 })
+                    let glyph = v.style(ui.Style { color: .Some(rgb(0xffffff)), font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center) })
+                    v.row("badge", ui.Box { w: fixed(15.0), h: fixed(15.0), align: .Center, justify: .Center, style: chip }) { mut v =>
+                        v.text_box("g", letter, fixed(15.0), .Hug, glyph)
+                    }
+                    v.text("name", n.caption(), name)
+                    if !n.detail.is_empty() { v.text("detail", clip_text(n.detail, 80), detail) }
+                }
+            }
+        }
+        vbar(mut v, "bar", k, h, s.tree_top, rows, s.tree.rows.len()) { row => Msg.TreeTop { row, rows } }
+    }
+    let top = s.tree_top
+    v.on_input { move e =>
+        if e.x > w - SCROLL_W { return .Pass }
+        let row = top + fit_count(e.y, ROW_H)
+        let depth = if row < s.tree.rows.len() { s.tree.rows[row].1 } else { 0 }
+        let from = 6.0 + depth.to_f32() * 15.0
+        match e.kind {
+            .Down { button: .Left, clicks } => .Send(Msg.TreePress { row, twisty: e.x >= from - 4.0 && e.x < from + 14.0, clicks })
+            .Down { button: .Right, .. } => .Send(Msg.TreeMenu { row, x: e.rect.x + e.x, y: e.rect.y + e.y })
+            .Wheel { dy, .. } => .Send(Msg.TreeWheel { dy, rows })
+            .Key { key: .Up, .. } => .Send(Msg.TreeKey { by: -1 })
+            .Key { key: .Down, .. } => .Send(Msg.TreeKey { by: 1 })
+            .Key { key: .PageUp, .. } => .Send(Msg.TreeKey { by: -15 })
+            .Key { key: .PageDown, .. } => .Send(Msg.TreeKey { by: 15 })
+            .Key { key: .Left, .. } => .Send(Msg.TreeOpen { open: false })
+            .Key { key: .Right, .. } => .Send(Msg.TreeOpen { open: true })
+            .Key { key: .Enter, .. } => .Send(Msg.Act { action: .View100 })
+            .Key { key: .Delete, .. } => .Send(Msg.Act { action: .Drop })
+            _ => .Pass
+        }
+    }
+}
+
+fn sub_tab(mut v: ui.View<Msg>, key: str, label: str, on: bool, k: Look, move msg: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 4.0), font: if on { bold_font() } else { ui_font() }, color: .Some(if on { k.accent } else { k.dim })
+        bg: .Some(k.panel), hover_bg: .Some(k.hover)
+    })
+    v.button_box(key, label, .Hug, fixed(27.0), st, move msg)
+}
+
+fn draw_browser(s: App, mut v: ui.View<Msg>, k: Look, w: f32, h: f32) {
+    if s.servers.is_empty() || s.selected == 0 && s.tree.nodes[0].kids.is_empty() {
+        let dim = ink(mut v, k.dim, ui_font())
+        v.col("empty", ui.Box { h: .Fill, w: .Fill, pad: ui.Insets.all(40.0), gap: 14.0 }) { mut v =>
+            let big = ink(mut v, k.text, ui.Font.sized(20.0, ui.FACE_SEMIBOLD))
+            v.text("t", "Connect to a PostgreSQL server", big)
+            v.text("d", "Saved servers appear in the tree on the left. Passwords in ~/.pgpass are used automatically.", dim)
+            push_button(mut v, "add", "Add Server", true, false, k, .Act { action: .AddServer })
+        }
+        return
+    }
+    let bar = fill(mut v, k.panel)
+    v.row("detail-tabs", ui.Box { h: fixed(28.0), style: bar }) { mut v =>
+        sub_tab(mut v, "p", "Properties", s.detail is .Properties, k, .ShowDetail { detail: .Properties })
+        sub_tab(mut v, "s", if s.tree.nodes[s.selected].kind is .Server { "Activity" } else { "Statistics" }, s.detail is .Statistics, k, .ShowDetail { detail: .Statistics })
+        sub_tab(mut v, "d", "Dependencies", s.detail is .Dependencies, k, .ShowDetail { detail: .Dependencies })
+        sub_tab(mut v, "q", "SQL Only", s.detail is .Sql, k, .ShowDetail { detail: .Sql })
+    }
+    rule_h(mut v, "detail-line", k)
+    let rest = h - 29.0
+    let full_sql = s.detail is .Sql
+    let top_h = if full_sql { 0.0 } else { std.f32.floor((rest - 5.0) * s.detail_split) }
+    if !full_sql {
+        let area = v.style(ui.Style { bg: .Some(k.bg), clip_children: true })
+        v.col("detail", ui.Box { h: fixed(top_h), style: area }) { mut v => draw_detail(s, mut v, k, w, top_h) }
+        let start = BAR_H + TABS_H + 29.0
+        splitter(mut v, "detail-split", k, false, w) { ev => .Some(Msg.DetailSplit { at: (ev.y - start) / (rest - 5.0) }) }
+    }
+    let sql_h = rest - top_h - if full_sql { 0.0 } else { 5.0 }
+    draw_code(s.ddl, mut v, k, "ddl", w, sql_h)
+    let (cols, rows) = code_size(k, w, sql_h)
+    let drag = s.dragging
+    v.on_input { move e => editor_input(e, s.ddl, k, rows, cols, drag, w) }
+}
+
+fn draw_detail(s: App, mut v: ui.View<Msg>, k: Look, w: f32, h: f32) {
+    let n = s.tree.nodes[s.selected]
+    let dim = ink(mut v, k.dim, ui_font())
+    if !s.details_error.is_empty() {
+        let bad = ink(mut v, k.danger, ui_font())
+        v.col("err", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => v.text("e", s.details_error, bad) }
+        return
+    }
+    if s.details.len() < 4 {
+        if n.folder {
+            let rows: Vec<(str, str)> = [(s.tree.nodes[c].name.clone(), s.tree.nodes[c].detail.clone()) for c in n.kids]
+            pairs(mut v, k, "Name", "Detail", rows, w, h)
+        } else {
+            let text = if s.details_busy { "Loading..." } else if n.kind is .Server { "Not connected. Double-click the server to connect." } else { "" }
+            v.col("wait", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => v.text("t", text, dim) }
+        }
+        return
+    }
+    match s.detail {
+        .Statistics => {
+            if s.details[2].rows == 0 { v.col("none", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => v.text("t", "No statistics for this kind of object.", dim) }; return }
+            draw_grid(s, mut v, k, s.details[2], s.detail_grid, .None, w, h)
+        }
+        .Dependencies => {
+            let t = s.details[3]
+            let rows: Vec<(str, str)> = [("${t.text(r, 0)}  (${t.text(r, 2)})", t.text(r, 1)) for r in 0..t.rows]
+            pairs(mut v, k, "Direction", "Object", rows, w, h)
+        }
+        _ => {
+            let t = s.details[0]
+            let rows: Vec<(str, str)> = [(t.text(r, 0), t.text(r, 1)) for r in 0..t.rows]
+            pairs(mut v, k, "Property", "Value", rows, w, h)
+        }
+    }
+}
+
+/// A scrolling two-column list.
+fn pairs(mut v: ui.View<Msg>, k: Look, a: str, b: str, rows: [(str, str)], w: f32, h: f32) {
+    let head = fill(mut v, k.bar)
+    let bold = ink(mut v, k.text, bold_font())
+    let left = ink(mut v, k.text, ui_font())
+    let odd = fill(mut v, k.stripe)
+    let even = fill(mut v, k.bg)
+    let first = std.num.min<f32>(260.0, w * 0.4)
+    v.row("head", ui.Box { h: fixed(HEAD_H), align: .Center, style: head, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.text_box("a", a, fixed(first), .Hug, bold)
+        v.text("b", b, bold)
+    }
+    v.scroll("list", ui.Box { h: fixed(h - HEAD_H) }) { mut v =>
+        for i in 0..std.num.min(rows.len(), 2000) {
+            v.row_ix(i, ui.Box { align: .Start, style: if i % 2 == 1 { odd } else { even }, pad: ui.Insets.xy(10.0, 3.0) }) { mut v =>
+                v.text_box("a", clip_text(rows[i].0, 60), fixed(first), .Hug, left)
+                v.text_box("b", rows[i].1, .Fill, .Hug, left)
+            }
+        }
+    }
+}
+
+// ---- query tool -----------------------------------------------------------------------------
+
+fn draw_query(s: App, t: Tab, mut v: ui.View<Msg>, k: Look, w: f32, h: f32) {
+    let bar = fill(mut v, k.panel)
+    let busy = t.busy != 0
+    v.row("query-tools", ui.Box { h: fixed(33.0), align: .Center, gap: 2.0, style: bar, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        tool(mut v, "run", "Execute (F5)", !busy, k, .Run)
+        tool(mut v, "explain", "Explain (F7)", !busy, k, .Explain { analyze: false })
+        tool(mut v, "analyze", "Analyze", !busy, k, .Explain { analyze: true })
+        tool(mut v, "stop", "Cancel", busy && t.pid != 0, k, .Stop)
+        divider_v(mut v, "d", k)
+        tool(mut v, "open", "Open", true, k, .AskFile { use: .Open })
+        tool(mut v, "save", "Save", true, k, .AskFile { use: .Save })
+        tool(mut v, "csv", "Export CSV", !t.tables.is_empty(), k, .AskFile { use: .Export })
+        v.space()
+        let where = ink(mut v, k.dim, small_font())
+        v.text("where", "${t.database} on ${s.servers[t.server].profile.name}", where)
+    }
+    rule_h(mut v, "query-line", k)
+    let rest = h - 34.0
+    let top_h = std.f32.floor((rest - 5.0) * t.split)
+    draw_code(t.ed, mut v, k, "editor", w, top_h)
+    let (cols, rows) = code_size(k, w, top_h)
+    let drag = s.dragging
+    v.on_input { move e => editor_input(e, t.ed, k, rows, cols, drag, w) }
+    let start = BAR_H + TABS_H + 34.0
+    splitter(mut v, "query-split", k, false, w) { ev => .Some(Msg.Split { at: (ev.y - start) / (rest - 5.0) }) }
+    let out_h = rest - top_h - 5.0
+    v.row("out-tabs", ui.Box { h: fixed(28.0), style: bar }) { mut v =>
+        if t.tables.len() <= 1 { sub_tab(mut v, "o", "Data Output", t.pane is .Output, k, .ShowPane { pane: .Output }) }
+        else {
+            for i in 0..std.num.min(t.tables.len(), 12) {
+                sub_tab(mut v, "o$i", "Result ${i + 1}", t.pane is .Output && t.shown == i, k, .ShowResult { index: i })
+            }
+        }
+        sub_tab(mut v, "m", "Messages", t.pane is .Messages, k, .ShowPane { pane: .Messages })
+    }
+    rule_h(mut v, "out-line", k)
+    let body = out_h - 29.0
+    if t.pane is .Messages {
+        let text = v.style(ui.Style { color: .Some(if t.failed { k.danger } else { k.text }), font: mono_font() })
+        v.scroll("messages", ui.Box { h: fixed(body), pad: ui.Insets.all(10.0) }) { mut v =>
+            v.text_box("m", if busy { "Running..." } else { t.messages }, .Fill, .Hug, text)
+        }
+    } else if t.shown < t.tables.len() {
+        draw_grid(s, mut v, k, t.tables[t.shown], t.grid, .None, w, body)
+    } else {
+        let dim = ink(mut v, k.dim, ui_font())
+        v.col("no-output", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => v.text("t", if busy { "Running..." } else { "Execute a query to see its rows here." }, dim) }
+    }
+}
+
+/// Visible columns and rows of a code pane.
+fn code_size(k: Look, w: f32, h: f32) -> (u64, u64) { (fit_count(w - GUTTER - SCROLL_W - 8.0, k.cw), fit_count(h, ROW_H)) }
+
+fn tone_color(k: Look, t: syntax.Tone) -> ui.Color {
+    match t {
+        .Keyword | .Type => k.keyword
+        .StringLit => k.string
+        .Comment => k.comment
+        .Number | .Constant => k.number
+        _ => k.text
+    }
+}
+
+fn draw_code(e: Editor, mut v: ui.View<Msg>, k: Look, key: str, w: f32, h: f32) {
+    let (cols, rows) = code_size(k, w, h)
+    let area = v.style(ui.Style { bg: .Some(k.bg), clip_children: true })
+    let caret_line = e.line_at(e.caret)
+    let (lo, hi) = (e.sel_start(), e.sel_end())
+    v.row(key, ui.Box { w: fixed(w), h: fixed(h), style: area }) { mut v =>
+        v.col("lines", ui.Box { w: fixed(w - SCROLL_W), h: .Fill }) { mut v =>
+            let gutter = v.style(ui.Style { bg: .Some(k.panel) })
+            let number = v.style(ui.Style { color: .Some(k.dim), font: ui.Font.aligned(12.0, ui.FACE_MONO, .Right) })
+            let marked = fill(mut v, k.pick)
+            let here = fill(mut v, k.stripe)
+            let caret = fill(mut v, k.text)
+            let wrong = fill(mut v, k.danger)
+            let spans: Vec<syntax.Span> = []
+            for l in e.top..std.num.min(e.top + rows + 1, e.line_count()) {
+                let line = e.line(l)
+                let from = e.starts[l]
+                let end = e.line_end(l)
+                v.row_ix(l - e.top, ui.Box { h: fixed(ROW_H) }) { mut v =>
+                    v.row("n", ui.Box { w: fixed(GUTTER), h: .Fill, align: .Center, style: gutter, pad: ui.Insets { right: 10.0 } }) { mut v =>
+                        v.text_box("t", "${l + 1}", fixed(GUTTER - 10.0), .Hug, number)
+                    }
+                    v.stack("code", ui.Box { h: .Fill, style: if l == caret_line { here } else { ui.StyleId.none() } }) { mut v =>
+                        if hi > lo && lo <= end && hi >= from {
+                            let a = std.text.char_count(e.text[from..std.num.max(lo, from)])
+                            // Show the selected line break as one extra cell.
+                            let b = std.text.char_count(e.text[from..std.num.min(hi, end)]) + if hi > end { 1 } else { 0 }
+                            if b > e.left && b > a {
+                                let x = a.saturating_sub(e.left)
+                                bar_at(mut v, "sel", x.to_f32() * k.cw + 6.0, ((b - e.left) - x).to_f32() * k.cw, ROW_H, 0.0, marked)
+                            }
+                        }
+                        v.row("text", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 6.0 } }) { mut v =>
+                            let lexer = e.lex[l]
+                            spans.clear()
+                            syntax.lex_line(mut lexer, line, mut spans)
+                            let col: u64 = 0
+                            for i in 0..spans.len() {
+                                let sp = spans[i]
+                                let n = std.text.char_count(line[sp.start..sp.end])
+                                let (c0, c1) = (std.num.max(col, e.left), std.num.min(col + n, e.left + cols + 1))
+                                if c1 > c0 {
+                                    let st = ink(mut v, tone_color(k, sp.tone), mono_font())
+                                    let shown = cell_text(std.bytes.of_str(line[sp.start..sp.end]), c0 - col, c1 - c0)
+                                    v.text_box("s$i", shown, fixed((c1 - c0).to_f32() * k.cw), .Hug, st)
+                                }
+                                col += n
+                            }
+                        }
+                        if e.error_at is .Some(at) && at >= from && at <= end {
+                            let c = std.text.char_count(e.text[from..at])
+                            if c >= e.left { bar_at(mut v, "bad", (c - e.left).to_f32() * k.cw + 6.0, k.cw * 3.0, 2.0, ROW_H - 3.0, wrong) }
+                        }
+                        if l == caret_line {
+                            let c = std.text.char_count(e.text[from..e.caret])
+                            if c >= e.left { bar_at(mut v, "caret", (c - e.left).to_f32() * k.cw + 5.0, 2.0, ROW_H - 2.0, 1.0, caret) }
+                        }
+                    }
+                }
+            }
+        }
+        vbar(mut v, "bar", k, h, e.top, rows, e.line_count()) { line => Msg.Ed { op: .Top { line }, rows, cols } }
+    }
+}
+
+/// A bare rectangle at (`x`, `y`) of a stack.
+fn bar_at(mut v: ui.View<Msg>, key: str, x: f32, w: f32, h: f32, y: f32, style: ui.StyleId) {
+    v.row(key, ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v => v.rect("r", ui.Box { w: fixed(w), h: fixed(h), style }) }
+}
+
+fn editor_input(e: ui.InputEvent, ed: Editor, k: Look, rows: u64, cols: u64, dragging: bool, w: f32) -> ui.Reply<Msg> {
+    let line = ed.top + fit_count(e.y, ROW_H)
+    let col = ed.left + fit_count(e.x - GUTTER - 6.0 + k.cw / 2.0, k.cw)
+    let shift = e.mods.shift
+    let ctrl = e.mods.cmd
+    let op: EdOp = match e.kind {
+        .Down { button: .Left, clicks } => {
+            if e.x > w - SCROLL_W { return .Pass }
+            .Press { line, col, extend: shift, clicks }
+        }
+        .Move => { if !dragging { return .Pass }; .Drag { line, col } }
+        .Up { .. } | .Cancel => return .Send(Msg.Release)
+        .Wheel { dx, dy, .. } => .Wheel { dy, dx }
+        .Text { text } => .Type { text: text.clone() }
+        .Key { key, .. } => match key {
+            .Space => { if ctrl { return .Pass }; .Type { text: " " } }
+            .Enter => { if ctrl { return .Send(Msg.Run) }; .Newline }
+            .Tab => .Tab { back: shift }
+            .Backspace => .Backspace { word: ctrl }
+            .Delete => .Delete { word: ctrl }
+            .Left => .Move { to: if ctrl { .WordLeft } else { .Left }, extend: shift }
+            .Right => .Move { to: if ctrl { .WordRight } else { .Right }, extend: shift }
+            .Up => .Move { to: .Up, extend: shift }
+            .Down => .Move { to: .Down, extend: shift }
+            .Home => .Move { to: if ctrl { .DocStart } else { .Home }, extend: shift }
+            .End => .Move { to: if ctrl { .DocEnd } else { .End }, extend: shift }
+            .PageUp => .Move { to: .PageUp, extend: shift }
+            .PageDown => .Move { to: .PageDown, extend: shift }
+            .Char { ch } => {
+                if !ctrl { return .Pass }
+                if ch == 'c' { .Copy } else if ch == 'x' { .Cut } else if ch == 'v' { .Paste }
+                else if ch == 'a' { .SelectAll } else if ch == '/' { .Comment } else if ch == 'y' { .Redo }
+                else if ch == 'z' || ch == 'Z' { if shift { .Redo } else { .Undo } } else { return .Pass }
+            }
+            _ => return .Pass
+        }
+        _ => return .Pass
+    }
+    .Send(Msg.Ed { op: move op, rows, cols })
+}
+
+// ---- grids ----------------------------------------------------------------------------------
+
+/// `max` characters of `b` after `skip`, on one line, with an ellipsis when more follows.
+pub fn cell_text(b: [u8], skip: u64, max: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(b.len(), max * 4) + 4)
+    let at: u64 = 0
+    let seen: u64 = 0
+    let last: u64 = 0
+    while at < b.len() {
+        let next = at + 1
+        while next < b.len() && b[next] & 0xC0 == 0x80 { next += 1 }
+        if seen >= skip {
+            if seen == skip + max {
+                // Trade the last character for the ellipsis.
+                let kept = std.text.from_utf8_lossy(out.view_of()[0..last])
+                return "$kept…"
+            }
+            last = out.len()
+            if b[at] < 0x20 { out.push_byte(' ') } else { out.push_bytes(b[at..next]) }
+        }
+        seen += 1
+        at = next
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Draws `t` with its own scroll bars, filling `w` by `h`.
+fn draw_grid(s: App, mut v: ui.View<Msg>, k: Look, t: Table, g: Grid, d: Option<view DataView>, w: f32, h: f32) {
+    let drafting = if d is .Some(x) { x.draft is .Some(_) } else { false }
+    let count = t.rows + if drafting { 1 } else { 0 }
+    let rows = fit_count(h - HEAD_H - SCROLL_W, ROW_H)
+    let chars = fit_count(w - GUTTER - SCROLL_W, k.cw)
+    let area = v.style(ui.Style { bg: .Some(k.bg), clip_children: true })
+    if g.widths.len() != t.cols.len() { return }
+    let first = g.col_at(g.left)
+    let hidden = g.left - g.x_of(first)
+    v.stack("grid", ui.Box { w: fixed(w), h: fixed(h), style: area }) { mut v =>
+        v.col("cells", ui.Box { h: .Fill }) { mut v =>
+            let head = fill(mut v, k.bar)
+            let title = v.style(ui.Style { color: .Some(k.text), font: bold_font() })
+            let edge = v.style(ui.Style { bg: .Some(k.line) })
+            v.row("head", ui.Box { h: fixed(HEAD_H), align: .Center, style: head }) { mut v =>
+                v.rect("corner", ui.Box { w: fixed(GUTTER), h: .Fill })
+                let left = chars + 1
+                for c in first..t.cols.len() {
+                    if left == 0 { break }
+                    let skip = if c == first { hidden } else { 0 }
+                    let n = std.num.min(g.widths[c] - skip, left)
+                    left -= n
+                    let arrow = if d is .Some(x) && x.sort == t.cols[c].name { if x.desc { " ▾" } else { " ▴" } } else { "" }
+                    v.row_at("h", c, ui.Box { w: fixed(n.to_f32() * k.cw), h: .Fill, align: .Center }) { mut v =>
+                        v.text_box("t", " ${cell_text(std.bytes.of_str(t.cols[c].name), skip, n.saturating_sub(2))}$arrow", fixed(n.to_f32() * k.cw - 1.0), .Hug, title)
+                        v.rect("e", ui.Box { w: fixed(1.0), h: .Fill, style: edge })
+                    }
+                }
+            }
+            let number = v.style(ui.Style { color: .Some(k.dim), font: ui.Font.aligned(12.0, ui.FACE_MONO, .Right) })
+            let gutter = fill(mut v, k.panel)
+            let odd = fill(mut v, k.stripe)
+            let even = fill(mut v, k.bg)
+            let marked = fill(mut v, k.pick)
+            let plain = ink(mut v, k.text, mono_font())
+            let null = ink(mut v, k.dim.with_alpha(0.7), mono_font())
+            for r in g.top..std.num.min(g.top + rows + 1, count) {
+                let new = r == t.rows
+                v.row_ix(r - g.top, ui.Box { h: fixed(ROW_H), align: .Center, style: if r % 2 == 1 { odd } else { even } }) { mut v =>
+                    v.row("n", ui.Box { w: fixed(GUTTER), h: .Fill, align: .Center, style: gutter }) { mut v =>
+                        v.text_box("t", if new { "new" } else { "${r + 1}" }, fixed(GUTTER - 8.0), .Hug, number)
+                    }
+                    let left = chars + 1
+                    for c in first..t.cols.len() {
+                        if left == 0 { break }
+                        let skip = if c == first { hidden } else { 0 }
+                        let n = std.num.min(g.widths[c] - skip, left)
+                        left -= n
+                        let nil = false
+                        let text = if new {
+                            let x = if d is .Some(dv) && dv.draft is .Some(cells) && cells[c] is .Some(x) { x.clone() } else { nil = true; "default" }
+                            cell_text(std.bytes.of_str(x), skip, n.saturating_sub(2))
+                        } else if t.is_null(r, c) {
+                            nil = true
+                            cell_text(std.bytes.of_str("NULL"), skip, n.saturating_sub(2))
+                        } else {
+                            // Right-aligned text only loses characters once the blank space left of it has scrolled away.
+                            let lead = if t.cols[c].align is .Right { g.widths[c].saturating_sub(t.cell(r, c).len() + 2) } else { 0 }
+                            cell_text(t.cell(r, c), skip.saturating_sub(lead), n.saturating_sub(2))
+                        }
+                        let right = t.cols[c].align is .Right && !nil && !new
+                        v.row_at("c", c, ui.Box {
+                            w: fixed(n.to_f32() * k.cw), h: .Fill, align: .Center, justify: if right { .End } else { .Start }
+                            style: if g.has(r, c) { marked } else { ui.StyleId.none() }, pad: ui.Insets.xy(k.cw, 0.0)
+                        }) { mut v => v.text("t", text, if nil { null } else { plain }) }
+                    }
+                }
+            }
+        }
+        v.row("side", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            vbar(mut v, "bar", k, h - SCROLL_W, g.top, rows, count) { row => Msg.Grid { op: .Top { row }, rows, cols: chars } }
+        }
+        v.col("under", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            hbar(mut v, "bar", k, w - SCROLL_W, g.left, chars, g.total()) { x => Msg.Grid { op: .Left { x }, rows, cols: chars } }
+        }
+        if d is .Some(dv) && dv.edit is .Some(ce) && ce.row >= g.top && ce.row <= g.top + rows {
+            let x = g.x_of(ce.col).saturating_sub(g.left).to_f32() * k.cw + GUTTER
+            let y = HEAD_H + (ce.row - g.top).to_f32() * ROW_H - 3.0
+            let wide = std.num.max<f32>(g.widths[ce.col].to_f32() * k.cw, 160.0)
+            v.row("edit-layer", ui.Box { h: .Fill, pad: ui.Insets { left: std.num.min<f32>(x, std.num.max<f32>(w - wide - SCROLL_W, 0.0)), top: y } }) { mut v =>
+                let st = v.style(ui.Style { bg: .Some(k.bg), color: .Some(k.text), font: mono_font(), border_w: 2.0, border: .Some(k.accent), radius: 3.0, pad: ui.Insets.xy(6.0, 2.0) })
+                v.field("cell", "Cell value", ce.text, ui.FieldSpec { w: fixed(wide), h: fixed(ROW_H + 6.0), style: st }) { move text => Msg.CellText { v: move text } }
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .CellCommit)
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CellCancel)
+            }
+        }
+    }
+    let drag = s.dragging
+    let sizing = s.sizing is .Some(_)
+    v.on_input { move e =>
+        if (e.x > w - SCROLL_W || e.y > h - SCROLL_W) && e.kind is .Down { return .Pass }
+        let col = g.col_at(g.left + fit_count(e.x - GUTTER, k.cw))
+        let row = g.top + fit_count(e.y - HEAD_H, ROW_H)
+        let shift = e.mods.shift
+        let ctrl = e.mods.cmd
+        let page = std.num.max(rows, 2).to_i64() - 1
+        let op: GridOp = match e.kind {
+            .Down { button: .Left, clicks } => if e.y < HEAD_H {
+                if g.edge_at(g.left + fit_count(e.x - GUTTER, k.cw)) is .Some(c) { .Grab { col: c } } else { .Header { col } }
+            } else { .Press { row, col, extend: shift, clicks } }
+            .Move => if sizing { .Size { x: g.left + fit_count(e.x - GUTTER, k.cw) } } else if drag { .Drag { row, col } } else { return .Pass }
+            .Up { .. } | .Cancel => return .Send(Msg.Release)
+            .Wheel { dx, dy, .. } => if shift { .Wheel { dy: 0.0, dx: dy } } else { .Wheel { dy, dx } }
+            .Key { key, .. } => match key {
+                .Up => .Move { rows: -1, cols: 0, extend: shift }
+                .Down => .Move { rows: 1, cols: 0, extend: shift }
+                .Left => .Move { rows: 0, cols: -1, extend: shift }
+                .Right => .Move { rows: 0, cols: 1, extend: shift }
+                .PageUp => .Move { rows: -page, cols: 0, extend: shift }
+                .PageDown => .Move { rows: page, cols: 0, extend: shift }
+                .Home => .Move { rows: if ctrl { -1_000_000_000 } else { 0 }, cols: -100_000, extend: shift }
+                .End => .Move { rows: if ctrl { 1_000_000_000 } else { 0 }, cols: 100_000, extend: shift }
+                .Enter | .F { n: 2 } => .Edit
+                .Char { ch } => { if ctrl && ch == 'c' { .Copy } else if ctrl && ch == 'a' { .SelectAll } else { return .Pass } }
+                _ => return .Pass
+            }
+            _ => return .Pass
+        }
+        .Send(Msg.Grid { op, rows, cols: chars })
+    }
+}
+
+fn draw_data(s: App, t: Tab, mut v: ui.View<Msg>, k: Look, w: f32, h: f32) {
+    let .Some(d) = t.data else { return }
+    let busy = t.busy != 0
+    let drafting = d.draft is .Some(_)
+    let editable = d.updatable && !d.keys.is_empty()
+    let bar = fill(mut v, k.panel)
+    v.row("data-tools", ui.Box { h: fixed(35.0), align: .Center, gap: 2.0, style: bar, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        tool(mut v, "reload", "Reload (F5)", !busy, k, .Reload)
+        tool(mut v, "stop", "Cancel", busy && t.pid != 0, k, .Stop)
+        divider_v(mut v, "d1", k)
+        if drafting {
+            tool(mut v, "save", "Save Row", !busy, k, .SaveRow)
+            tool(mut v, "discard", "Discard Row", true, k, .DropRow)
+        } else {
+            tool(mut v, "add", "Add Row", d.updatable && !busy && !t.tables.is_empty(), k, .AddRow)
+            tool(mut v, "del", "Delete Row", editable && !busy, k, .AskDeleteRow)
+        }
+        divider_v(mut v, "d2", k)
+        for n in [100u64, 1000, 0] {
+            let label = if n == 0 { "All rows" } else { "$n rows" }
+            sub_tab(mut v, "l$n", label, d.limit == n, k, .Limit { n })
+        }
+        tool(mut v, "csv", "Export CSV", !t.tables.is_empty(), k, .AskFile { use: .Export })
+        let label = ink(mut v, k.dim, ui_font())
+        v.text("wl", " WHERE ", label)
+        let st = field_style(mut v, k)
+        v.field("filter", "Filter, for example: id > 10", d.filter, ui.FieldSpec { h: fixed(26.0), style: st }) { move text => Msg.Filter { v: move text } }
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Reload)
+    }
+    rule_h(mut v, "data-line", k)
+    if t.tables.is_empty() {
+        let dim = ink(mut v, k.dim, ui_font())
+        v.col("wait", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => v.text("t", if busy { "Loading..." } else { "Nothing loaded. Press F5 to try again." }, dim) }
+        return
+    }
+    draw_grid(s, mut v, k, t.tables[0], t.grid, .Some(d), w, h - 36.0)
+}
+
+// ---- menu and dialogs -----------------------------------------------------------------------
+
+fn draw_menu(s: App, m: Menu, mut v: ui.View<Msg>, k: Look, w: f32, h: f32) {
+    let acts = s.actions(m.node)
+    let tall = acts.len().to_f32() * 26.0 + 10.0
+    let x = std.num.max<f32>(std.num.min<f32>(m.x, w - 220.0), 0.0)
+    let y = std.num.max<f32>(std.num.min<f32>(m.y, h - tall), 0.0)
+    let back = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()) })
+    v.stack("menu", ui.Box { h: .Fill, style: back, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.on_click(.CloseMenu)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseMenu)
+        let card = v.style(ui.Style { bg: .Some(k.bg), border_w: 1.0, border: .Some(k.line), radius: 6.0, pad: ui.Insets.all(4.0), shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.25 })
+        v.col("items", ui.Box { w: fixed(210.0), style: card }) { mut v =>
+            let item = v.style(ui.Style { bg: .Some(k.bg), hover_bg: .Some(k.pick), color: .Some(k.text), font: ui_font(), radius: 4.0, pad: ui.Insets.xy(10.0, 4.0) })
+            let hot = v.style(ui.Style { bg: .Some(k.bg), hover_bg: .Some(k.pick), color: .Some(k.danger), font: ui_font(), radius: 4.0, pad: ui.Insets.xy(10.0, 4.0) })
+            for i in 0..acts.len() {
+                let a = acts[i]
+                v.button_box("i$i", a.label(), .Fill, fixed(26.0), if a is .Drop | .DropCascade | .Truncate | .RemoveServer { hot } else { item }, .Act { action: a })
+            }
+        }
+    }
+}
+
+fn field_style(mut v: ui.View<Msg>, k: Look) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(k.bg), color: .Some(k.text), font: ui_font(), border_w: 1.0, border: .Some(k.line), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0) })
+}
+
+/// Opens the dimmed layer and card every dialog sits in.
+@inline
+fn dialog_card(mut v: ui.View<Msg>, k: Look, w: f32, title: str, body: |mut ui.View<Msg>| -> ()) {
+    let back = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.4)) })
+    v.col("dialog", ui.Box { h: .Fill, style: back, align: .Center, justify: .Center }) { mut v =>
+        // Declared in here because an overlay keeps keys from the window behind it.
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Accept)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Dismiss)
+        let card = v.style(ui.Style { bg: .Some(k.bg), border_w: 1.0, border: .Some(k.line), radius: 8.0, pad: ui.Insets.all(20.0), shadow_blur: 30.0, shadow_dy: 8.0, shadow_alpha: 0.35 })
+        v.col("card", ui.Box { w: fixed(w), gap: 12.0, style: card }) { mut v =>
+            let big = ink(mut v, k.text, ui.Font.sized(16.0, ui.FACE_SEMIBOLD))
+            v.text_box("title", title, .Fill, .Hug, big)
+            body(mut v)
+        }
+    }
+}
+
+fn buttons(mut v: ui.View<Msg>, k: Look, ok: str, danger: bool, cancel: bool) {
+    v.row("buttons", ui.Box { justify: .End, gap: 8.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+        if cancel { push_button(mut v, "cancel", "Cancel", false, false, k, .Dismiss); v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Dismiss) }
+        push_button(mut v, "ok", ok, !danger, danger, k, .Accept)
+    }
+}
+
+@inline
+fn form_row(mut v: ui.View<Msg>, k: Look, key: str, label: str, value: str, send: |move str| -> Msg) {
+    let name = ink(mut v, k.dim, ui_font())
+    let st = field_style(mut v, k)
+    v.row(key, ui.Box { align: .Center }) { mut v =>
+        v.text_box("l", label, fixed(130.0), .Hug, name)
+        v.field("f", label, value, ui.FieldSpec { h: fixed(28.0), style: st }, send)
+    }
+}
+
+/// A password box that shows dots. Click it, or it takes the keyboard when it is the only field.
+fn secret(mut v: ui.View<Msg>, k: Look, key: str, value: str) {
+    let dots = ""
+    for _ in 0..std.text.char_count(value) { dots.push("•") }
+    let hint = value.is_empty()
+    let text = ink(mut v, if hint { k.dim } else { k.text }, ui_font())
+    let st = field_style(mut v, k)
+    v.row(key, ui.Box { h: fixed(28.0), align: .Center, style: st }) { mut v =>
+        v.text("dots", if hint { "Click and type; kept in memory only" } else { dots }, text)
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button: .Left, .. } => .Take
+            .Text { text } => { let next = value.clone(); next.push(text); .Send(Msg.Form { field: .Password { v: move next } }) }
+            .Key { key: .Space, .. } => { let next = value.clone(); next.push(" "); .Send(Msg.Form { field: .Password { v: move next } }) }
+            .Key { key: .Backspace, .. } => {
+                let cut = if value.is_empty() { 0 } else { value.floor_char_boundary(value.len() - 1) }
+                .Send(Msg.Form { field: .Password { v: if e.mods.cmd { "" } else { value[0..cut].clone() } } })
+            }
+            _ => .Pass
+        }
+    }
+}
+
+fn body_text(mut v: ui.View<Msg>, k: Look, key: str, text: str) { let st = ink(mut v, k.text, ui_font()); v.text_box(key, text, .Fill, .Hug, st) }
+
+fn sql_text(mut v: ui.View<Msg>, k: Look, sql: str) {
+    let st = v.style(ui.Style { bg: .Some(k.panel), color: .Some(k.text), font: mono_font(), radius: 4.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(8.0) })
+    v.col("sql-box", ui.Box { style: st }) { mut v => let t = ink(mut v, k.text, mono_font()); v.text_box("sql", clip_text(sql, 600), .Fill, .Hug, t) }
+}
+
+fn draw_dialog(s: App, mut v: ui.View<Msg>, k: Look) {
+    match s.dialog {
+        .None => {}
+        .Server => dialog_card(mut v, k, 460.0, if s.form.server is .Some(_) { "Edit Server" } else { "Add Server" }) { mut v =>
+            let f = s.form
+            form_row(mut v, k, "name", "Name", f.profile.name) { move t => Msg.Form { field: .Name { v: move t } } }
+            form_row(mut v, k, "host", "Host", f.profile.host) { move t => Msg.Form { field: .Host { v: move t } } }
+            form_row(mut v, k, "port", "Port", f.port) { move t => Msg.Form { field: .Port { v: move t } } }
+            form_row(mut v, k, "user", "User", f.profile.user) { move t => Msg.Form { field: .User { v: move t } } }
+            let name = ink(mut v, k.dim, ui_font())
+            v.row("pw", ui.Box { align: .Center }) { mut v =>
+                v.text_box("l", "Password", fixed(130.0), .Hug, name)
+                secret(mut v, k, "input", f.password)
+            }
+            form_row(mut v, k, "db", "Maintenance DB", f.profile.database) { move t => Msg.Form { field: .Database { v: move t } } }
+            v.row("ssl", ui.Box { align: .Center }) { mut v =>
+                v.text_box("l", "SSL", fixed(130.0), .Hug, name)
+                for m in ["prefer", "disable", "require", "verify-full"] {
+                    sub_tab(mut v, m, m, f.profile.sslmode == m, k, .Form { field: .Ssl { v: m.clone() } })
+                }
+            }
+            if !f.error.is_empty() { let bad = ink(mut v, k.danger, ui_font()); v.text("error", f.error, bad) }
+            buttons(mut v, k, if f.server is .Some(_) { "Save" } else { "Save & Connect" }, false, true)
+        }
+        .Password { server, why } => dialog_card(mut v, k, 420.0, "Password for ${s.servers[server].profile.user}@${s.servers[server].profile.host}") { mut v =>
+            let bad = ink(mut v, k.danger, ui_font())
+            v.text_box("why", why, .Fill, .Hug, bad)
+            secret(mut v, k, "input", s.form.password)
+            buttons(mut v, k, "Connect", false, true)
+        }
+        .Confirm { title, sql, cascade, .. } => dialog_card(mut v, k, 520.0, title) { mut v =>
+            body_text(mut v, k, "w", if cascade { "This also drops everything that depends on it. It can't be undone." } else { "This can't be undone. The statement is:" })
+            sql_text(mut v, k, sql)
+            buttons(mut v, k, "Run It", true, true)
+        }
+        .DeleteRow { sql } => dialog_card(mut v, k, 520.0, "Delete this row?") { mut v =>
+            sql_text(mut v, k, sql)
+            buttons(mut v, k, "Delete", true, true)
+        }
+        .RemoveServer { server } => dialog_card(mut v, k, 440.0, "Remove ${s.servers[server].profile.name}?") { mut v =>
+            body_text(mut v, k, "w", "This only forgets the connection. Nothing on the server changes. Its open tabs are closed.")
+            buttons(mut v, k, "Remove", true, true)
+        }
+        .CloseTab { .. } => dialog_card(mut v, k, 440.0, "Close this tab?") { mut v =>
+            body_text(mut v, k, "w", "Unsaved SQL is lost, and an open transaction is rolled back.")
+            buttons(mut v, k, "Close Tab", true, true)
+        }
+        .Quit => dialog_card(mut v, k, 440.0, "Quit?") { mut v =>
+            body_text(mut v, k, "w", "Some tabs have unsaved SQL or an open transaction. Both are lost if you quit.")
+            buttons(mut v, k, "Quit", true, true)
+        }
+        .File { use } => dialog_card(mut v, k, 520.0, match use { .Open => "Open SQL File", .Save => "Save SQL As", .Export => "Export Result as CSV" }) { mut v =>
+            let st = field_style(mut v, k)
+            v.field("input", "Path", s.input, ui.FieldSpec { h: fixed(30.0), style: st }) { move t => Msg.Input { v: move t } }
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Accept)
+            if !(use is .Open) { body_text(mut v, k, "w", "An existing file is replaced. Relative paths start where the program was started.") }
+            buttons(mut v, k, if use is .Open { "Open" } else { "Save" }, false, true)
+        }
+        .Notice { title, text } => dialog_card(mut v, k, 520.0, title) { mut v =>
+            body_text(mut v, k, "t", text)
+            buttons(mut v, k, "Close", false, false)
+        }
+        .About => dialog_card(mut v, k, 480.0, "FastPgClient") { mut v =>
+            body_text(mut v, k, "a", "F5  Execute the selection or everything, or refresh the browser\nF7 / Shift+F7  Explain / explain analyze\nCtrl+E  New query tab      Ctrl+W  Close tab\nCtrl+O / Ctrl+S  Open / save SQL\nCtrl+/  Comment lines      Tab / Shift+Tab  Indent / outdent\nCtrl+C  Copy the selected cells or text")
+            body_text(mut v, k, "b", "Data tabs: double-click a cell or press Enter to edit it. Leaving it empty stores NULL; type '' for an empty string. Click a header to sort; drag its right edge to resize.")
+            buttons(mut v, k, "Close", false, false)
+        }
+    }
+}
+
+test "cell text is cut by characters on one line" {
+    assert cell_text(std.bytes.of_str("héllo\nworld"), 0, 20) == "héllo world"
+    assert cell_text(std.bytes.of_str("héllo"), 0, 5) == "héllo"
+    assert cell_text(std.bytes.of_str("héllo"), 0, 4) == "hél…"
+    assert cell_text(std.bytes.of_str("héllo"), 1, 10) == "éllo"
+    assert cell_text(std.bytes.of_str("abc"), 9, 4) == ""
+}
+
+test "a scroll bar maps its ends to the first and last page" {
+    assert track_to(0.0, 100.0, 10, 100) == 0
+    assert track_to(100.0, 100.0, 10, 100) == 90
+    assert track_to(50.0, 100.0, 10, 10) == 0
+}
