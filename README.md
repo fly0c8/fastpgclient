@@ -60,3 +60,5 @@ and stay in the memory of the Go program.
 | `web/sql.js` | everything about SQL text, without the page |
 
 `legacy-blood/` holds the earlier desktop version, written in Blood.
+
+© 2026 ZeroC8. Released under the [MIT License](LICENSE).
