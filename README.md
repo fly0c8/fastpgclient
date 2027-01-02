@@ -21,6 +21,9 @@ This opens the page in your browser and prints its link. `-no-browser` only prin
   constraints, indexes, triggers, extensions, roles and tablespaces, with properties, statistics, dependencies and SQL.
 - **Query tool**: highlighting, undo, F5 to run the selection or everything, F7 to explain, cancel, several results,
   messages with the error marked in the text, CSV export. Each tab has its own session.
+- **Joins**: Ctrl+click or Shift+click tables in the object browser, then Join Tables (toolbar or right-click) opens a
+  query that joins them along their foreign keys. Where none is declared, it matches column names to primary keys
+  (`customer_id` to `customers.id`) and says so in a comment, or else leaves a `<condition>` to fill in.
 - **View data**: filter, sort, edit cells, add and delete rows. Editing needs a primary key. A change that would not
   hit exactly one row is rolled back.
 - **Object actions** (right-click): create from a template, drop, truncate, vacuum, reindex, count, scripts.

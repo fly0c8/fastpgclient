@@ -139,6 +139,33 @@ func TestLiveKeysComeInKeyOrder(t *testing.T) {
 	}
 }
 
+func TestLiveLinksPairColumnsInKeyOrder(t *testing.T) {
+	s, target := liveSession(t)
+	ask(t, s, target, "BEGIN")
+	defer ask(t, s, target, "ROLLBACK")
+	ask(t, s, target, `CREATE TABLE shop.odd_child (b text, a int, up int, CHECK (a > 0), FOREIGN KEY (a, b) REFERENCES shop."Odd Table");
+ALTER TABLE shop.odd_child ADD PRIMARY KEY (a), ADD FOREIGN KEY (up) REFERENCES shop.odd_child`)
+	var ids []string
+	for _, n := range []string{`shop."Odd Table"`, "shop.odd_child", "shop.orders"} {
+		ids = append(ids, *ask(t, s, target, "SELECT '"+n+"'::regclass::oid")[0].rows[0][0])
+	}
+	tables := ask(t, s, target, linksQuery(ids))
+	r := tables[0].rows
+	if len(r) != 2 || *r[0][1] != ids[1] || *r[0][2] != ids[0] || *r[0][3] != "a" || *r[0][4] != "Key A" || *r[1][3] != "b" || *r[1][4] != "key'b" {
+		t.Errorf("%v", r)
+	}
+	var keys []string
+	for _, c := range tables[1].rows {
+		if *c[3] == "true" {
+			keys = append(keys, *c[1]+" "+*c[2])
+		}
+	}
+	slices.Sort(keys)
+	if !slices.Equal(keys, []string{"Key A N", "a N", "id N", "key'b S"}) {
+		t.Errorf("%v", keys)
+	}
+}
+
 func TestLiveResultsAndFaults(t *testing.T) {
 	s, target := liveSession(t)
 	o := runOn(s, target, "SELECT NULL AS a, '' AS b; SELECT i FROM generate_series(1, 5000) i; DO $$BEGIN RAISE NOTICE 'hey'; END$$")

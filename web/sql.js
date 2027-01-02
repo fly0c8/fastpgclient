@@ -109,6 +109,89 @@ export function script(verb, node) {
   return `SELECT ${cols.join(", ") || "*"}\nFROM ${rel};\n`;
 }
 
+/** A short name for each relation: the initials of its words, numbered where that is taken or reserved. */
+function aliases(names) {
+  const used = new Set();
+  return names.map((name) => {
+    const words = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").match(/[A-Za-z][A-Za-z0-9]*/g) ?? ["t"];
+    const short = words.map((w) => w[0].toLowerCase()).join("");
+    let alias = short;
+    for (let n = 2; used.has(alias) || RESERVED.has(alias); n++) alias = short + n;
+    used.add(alias);
+    return alias;
+  });
+}
+
+const snake = (name) => name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "_");
+
+/** Names that say nothing about their table, so that two columns called so are not related. */
+const GENERIC = new Set(["id", "uuid", "guid", "key", "pk", "code", "name", "no", "nr", "number", "type"]);
+
+/**
+ * Pairs [column of `from`, key column of `to`] that look like an undeclared foreign key, such as
+ * customer_id and customers.id, or null unless the whole key is matched. Columns are {name, type, key}.
+ */
+function guessKey(from, to) {
+  const table = snake(to.name);
+  const singular = [table, table.replace(/s$/, ""), table.replace(/es$/, ""), table.replace(/ies$/, "y")];
+  const declared = to.cols.filter((c) => c.key);
+  const key = declared.length ? declared : to.cols.filter((c) => snake(c.name) === "id"); // views have no keys
+  const pairs = key.map((k) => {
+    const own = snake(k.name);
+    const wanted = [...(GENERIC.has(own) ? [] : [own]), ...singular.map((s) => `${s}_${own}`)];
+    const cols = from.cols.filter((c) => c.type === k.type); // others would not compare
+    const squash = (s) => s.replaceAll("_", "");
+    const match = cols.find((c) => wanted.some((w) => squash(w) === squash(snake(c.name))))
+      ?? cols.find((c) => wanted.some((w) => snake(c.name).endsWith(`_${w}`))); // billing_address_id
+    return match && [match.name, k.name];
+  });
+  return pairs.length && pairs.every(Boolean) ? pairs : null;
+}
+
+/**
+ * A SELECT that joins `nodes` along their foreign keys, starting from the first. `links` and
+ * `columns` have the rows of a "links" request. Tables that no foreign key connects are joined where
+ * a column is named after another's primary key, with a comment to say so. Each table joins by one key; any others are only mentioned, since two
+ * keys to one table (say, billing and shipping address) rarely hold at once.
+ */
+export function joinSql(nodes, links, columns) {
+  const names = aliases(nodes.map((n) => n.name));
+  const alias = new Map(nodes.map((n, i) => [n.oid, names[i]]));
+  const keys = new Map(); // constraint -> {from, to, on}
+  for (const [id, from, to, a, b] of links) {
+    if (!keys.has(id)) keys.set(id, { from, to, on: [] });
+    keys.get(id).on.push(`${alias.get(from)}.${ident(a)} = ${alias.get(to)}.${ident(b)}`);
+  }
+  const placed = new Set([nodes[0].oid]);
+  const linksOf = (n) => [...keys.values()].filter((k) => (k.from === n.oid && placed.has(k.to)) || (k.to === n.oid && placed.has(k.from)));
+  const tables = new Map(nodes.map((n) => [n.oid, { name: n.name, cols: [] }]));
+  for (const [oid, name, type, key] of columns) tables.get(oid).cols.push({ name, type, key: key === "true" });
+  const guess = (n) => {
+    for (const p of nodes) {
+      if (!placed.has(p.oid)) continue;
+      for (const [from, to] of [[n.oid, p.oid], [p.oid, n.oid]]) {
+        const pairs = guessKey(tables.get(from), tables.get(to));
+        if (pairs) return pairs.map(([a, b]) => `${alias.get(from)}.${ident(a)} = ${alias.get(to)}.${ident(b)}`).join(" AND ");
+      }
+    }
+    return null;
+  };
+  const source = (n) => `${qualified(n)} ${alias.get(n.oid)}`;
+  const lines = [`FROM ${source(nodes[0])}`];
+  for (let rest = nodes.slice(1); rest.length; ) {
+    const next = rest.find((n) => linksOf(n).length) ?? rest.find(guess) ?? rest[0];
+    const [key, ...others] = linksOf(next).map((k) => k.on.join(" AND "));
+    const guessed = key ? null : guess(next);
+    if (guessed) lines.push("-- no foreign key, matched by column name:");
+    lines.push(`JOIN ${source(next)} ON ${key ?? guessed ?? "<condition>"}`);
+    // A name may hold a line break, which would end the comment.
+    for (const o of others) lines.push(`    -- another foreign key: ${o.replace(/[\r\n]+/g, " ")}`);
+    placed.add(next.oid);
+    rest = rest.filter((n) => n !== next);
+  }
+  return `SELECT ${names.map((a) => `${a}.*`).join(", ")}\n${lines.join("\n")}${lines.at(-1).includes("-- ") ? "\n" : ""};\n`;
+}
+
 /** A starting point for a new object beside or below `node`. */
 export function createTemplate(node) {
   const kind = node.folder ? node.kind : "schema";

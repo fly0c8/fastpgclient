@@ -300,6 +300,47 @@ def hostile_names(c):
     psql(f'DROP TABLE shop."{name}"')
 
 
+def join(c):
+    button = c.p.get_by_role("button", name="Join Tables")
+    picked = c.p.locator("#tree .row[aria-selected=true]")
+    c.node("orders", ".table").click()
+    expect(button).to_be_disabled()
+    c.node("customers", ".table").click(modifiers=["Control"])
+    expect(picked).to_have_count(2)
+    expect(c.p.get_by_role("button", name="Drop")).to_be_disabled()
+    c.p.keyboard.press("Delete")
+    expect(c.dialog).to_have_count(0)
+    button.click()
+    expect(c.editor).to_have_value("SELECT o.*, c.*\nFROM shop.orders o\nJOIN shop.customers c ON o.customer_id = c.id;\n")
+    c.p.keyboard.press("F5")
+    expect(c.status).to_have_text("50000 rows")
+    c.close_tab()
+    # Ctrl+click takes a table out again, and Shift+click adds all up to it.
+    c.node("customers", ".table").click(modifiers=["Control"])
+    expect(picked).to_have_count(1)
+    expect(button).to_be_disabled()
+    c.node("no_key", ".table").click()
+    c.node("orders", ".table").click(modifiers=["Shift"])
+    expect(picked).to_have_count(2)
+    c.menu(c.node("no_key", ".table"), "Join in Query Tool")
+    expect(c.editor).to_have_value("SELECT nk.*, o.*\nFROM shop.no_key nk\nJOIN shop.orders o ON <condition>;\n")
+    c.close_tab()
+    # Undeclared keys are matched by name.
+    psql("DROP TABLE IF EXISTS shop.refunds; CREATE TABLE shop.refunds (id int PRIMARY KEY, order_id int)")
+    c.menu(c.p.locator("#tree .row.folder.table"), "Refresh")
+    c.node("refunds", ".table").click()
+    c.node("orders", ".table").click(modifiers=["Control"])
+    button.click()
+    expect(c.editor).to_have_value("SELECT r.*, o.*\nFROM shop.refunds r\n-- no foreign key, matched by column name:\nJOIN shop.orders o ON r.order_id = o.id;\n")
+    c.p.keyboard.press("F5")
+    expect(c.status).to_have_text("0 rows")
+    c.close_tab()
+    psql("DROP TABLE shop.refunds")
+    # A plain click goes back to one.
+    c.node("orders", ".table").click()
+    expect(picked).to_have_count(1)
+
+
 def servers(c, config):
     c.p.get_by_role("button", name="Add Server").click()
     c.p.get_by_label("Name").fill("Second")
@@ -363,7 +404,7 @@ def main():
             c.p.keyboard.press("F5")
             expect(c.grid.locator(".cell")).to_have_text("42")
             c.close_tab()
-            for step in [lambda: browse(c), lambda: query(c), lambda: big_result(c), lambda: edit_data(c), lambda: unsortable(c), lambda: hostile_names(c), lambda: servers(c, Path(tmp) / "fastpgclient/servers.json")]:
+            for step in [lambda: browse(c), lambda: query(c), lambda: big_result(c), lambda: edit_data(c), lambda: unsortable(c), lambda: hostile_names(c), lambda: join(c), lambda: servers(c, Path(tmp) / "fastpgclient/servers.json")]:
                 step()
                 assert not trouble, trouble
             c.p.keyboard.press("Control+e")

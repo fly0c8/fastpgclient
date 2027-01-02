@@ -3,7 +3,7 @@ import { Browser } from "./browser.js";
 import { ask, h, menu, notice, onDrag } from "./dom.js";
 import { api, closeSession, request, whenLost } from "./link.js";
 import { forget, recall, remember } from "./passwords.js";
-import { KINDS, createTemplate, databaseOf, dropSql, faultText, isRelation, qualified, relationOf, script, showMs } from "./sql.js";
+import { KINDS, createTemplate, databaseOf, dropSql, faultText, isRelation, joinSql, qualified, relationOf, script, showMs } from "./sql.js";
 import { DataTab, QueryTab } from "./tabs.js";
 import { Tree } from "./tree.js";
 
@@ -19,6 +19,7 @@ const connected = (node) => !!serverOf(node)?.version;
 const tree = new Tree($("tree"), {
   load, menu: (node, x, y) => menu(x, y, actionsFor(node).map((id) => ({ ...ACTIONS[id], run: () => act(id) }))),
   select: () => { show(null); browse(); },
+  pick: () => { browse(); status(tree.picked.length > 1 ? `${tree.picked.length} tables selected` : ""); },
   open: (node) => (isRelation(node.kind) && !node.folder ? act("view100") : tree.toggle(node)),
   drop: () => { if (actionsFor(tree.selected).includes("drop")) act("drop"); },
   isOff: (node) => node.kind === "server" && !node.folder && !connected(node),
@@ -179,11 +180,13 @@ const ACTIONS = {
   count: { label: "Count Rows" }, create: { label: "New Object..." }, drop: { label: "Delete/Drop...", danger: true }, dropCascade: { label: "Drop Cascaded...", danger: true },
   truncate: { label: "Truncate...", danger: true }, maintain: { label: "Vacuum & Analyze" }, reindex: { label: "Reindex" }, refreshView: { label: "Refresh Data" },
   select: { label: "SELECT Script" }, insert: { label: "INSERT Script" }, update: { label: "UPDATE Script" }, copyName: { label: "Copy Name" },
+  join: { label: "Join in Query Tool" },
   addServer: { label: "Add Server..." }, editServer: { label: "Edit Server..." }, removeServer: { label: "Remove Server...", danger: true }, disconnect: { label: "Disconnect" },
 };
 
 /** What the context menu and toolbar offer for a node. */
 function actionsFor(node) {
+  if (tree.picked.length > 1) return ["join", "queryTool"]; // the others are for one object
   if (!node.parent) return ["addServer"];
   if (node.folder) return node.kind === "server" ? ["addServer"] : ["refresh", "create", "queryTool"];
   switch (node.kind) {
@@ -206,6 +209,22 @@ function queryTab(node, title, text = "", run = false) {
   return t;
 }
 
+/** Opens a query that joins the picked relations. */
+async function joinTab(nodes) {
+  const node = nodes[0];
+  status("Looking for foreign keys...");
+  const a = await request({ op: "links", session: `browse${node.server}`, server: node.server, database: databaseOf(node), oids: nodes.map((n) => n.oid) });
+  if (a.fault) {
+    status(a.fault.message);
+    notice("Could not look up the foreign keys", faultText(a.fault));
+    return;
+  }
+  const sql = joinSql(nodes, a.tables[0].rows, a.tables[1].rows);
+  queryTab(node, `Join - ${nodes.map((n) => n.name).join(", ")}`, sql);
+  status(sql.includes("ON <condition>") ? "Found no matching columns for some tables: fill in <condition>"
+    : sql.includes("-- no foreign key, matched") ? "Some tables have no foreign key and were matched by column name: check them" : "Joined by foreign keys");
+}
+
 function dataTab(node, limit) {
   addTab(new DataTab(app, serverOf(node), databaseOf(node), node.name, { name: qualified(node), oid: node.oid, updatable: node.kind === "table" }, limit)).run();
 }
@@ -221,6 +240,7 @@ async function act(id) {
     case "disconnect": if (await mayDisconnect(serverOf(node))) { disconnect(serverOf(node)); status(`Disconnected from ${name}`); } return;
     case "refresh": return refresh(node);
     case "queryTool": return queryTab(node, `Query - ${databaseOf(node) || name}`);
+    case "join": return joinTab([...tree.picked]);
     case "view100": return dataTab(node, 100);
     case "viewAll": return dataTab(node, 0);
     case "count": return queryTab(node, `Count - ${name}`, `SELECT count(*) FROM ${qualified(node)};\n`, true);
@@ -305,6 +325,7 @@ setInterval(() => { if (active?.busy) drawStatus(); }, 100);
 const tool = (label, run) => h("button", { textContent: label, onclick: run });
 const tools = {
   refresh: tool("Refresh", () => act("refresh")), queryTool: tool("Query Tool", () => act("queryTool")), view100: tool("View Data", () => act("view100")),
+  join: tool("Join Tables", () => act("join")),
   create: tool("New Object", () => act("create")), drop: tool("Drop", () => act("drop")), maintain: tool("Maintenance", () => act("maintain")),
 };
 const theme = tool("Dark", () => {
@@ -312,8 +333,10 @@ const theme = tool("Dark", () => {
   setTheme(light);
   api("PUT", "light", light).catch((e) => notice("The setting was not saved", e.message));
 });
-$("tools").append(tool("Add Server", () => act("addServer")), tools.refresh, h("span", { class: "rule" }), tools.queryTool, tools.view100, h("span", { class: "rule" }),
+$("tools").append(tool("Add Server", () => act("addServer")), tools.refresh, h("span", { class: "rule" }), tools.queryTool, tools.view100, tools.join, h("span", { class: "rule" }),
   tools.create, tools.drop, tools.maintain, h("span", { class: "gap" }), theme, tool("Help", help));
+
+tools.join.title = "Ctrl+click or Shift+click tables in the object browser to select several";
 
 function drawTools() {
   const can = actionsFor(tree.selected);
@@ -327,7 +350,8 @@ function setTheme(light) {
 
 function help() {
   const keys = [["F5", "Execute the selection or everything, reload rows, or refresh the browser"], ["Ctrl+Enter", "Execute"], ["F7 / Shift+F7", "Explain / explain analyze"],
-    ["Ctrl+E", "New query tab"], ["Alt+W", "Close tab"], ["Ctrl+O / Ctrl+S", "Open / save SQL"], ["Ctrl+/", "Comment lines"], ["Tab / Shift+Tab", "Indent / outdent; Esc leaves the editor"], ["Ctrl+C", "Copy the selected cells or text"]];
+    ["Ctrl+E", "New query tab"], ["Alt+W", "Close tab"], ["Ctrl+O / Ctrl+S", "Open / save SQL"], ["Ctrl+/", "Comment lines"], ["Tab / Shift+Tab", "Indent / outdent; Esc leaves the editor"], ["Ctrl+C", "Copy the selected cells or text"],
+    ["Ctrl/Shift+click", "Select several tables in the object browser, for Join Tables"]];
   ask({
     title: "FastPgClient", cancel: false,
     body: [h("dl", {}, ...keys.flatMap(([k, what]) => [h("dt", { textContent: k }), h("dd", { textContent: what })])),

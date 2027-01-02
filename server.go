@@ -186,7 +186,7 @@ func (a *App) putLight(w http.ResponseWriter, r *http.Request) {
 // Request is one message from the browser.
 type Request struct {
 	ID int `json:"id"`
-	// Op is run, children, details, keys, cancel or close.
+	// Op is run, children, details, keys, links, cancel or close.
 	Op       string `json:"op"`
 	Session  string `json:"session"`
 	Server   int    `json:"server"`
@@ -194,6 +194,8 @@ type Request struct {
 	SQL      string `json:"sql"`
 	Kind     string `json:"kind"`
 	Oid      string `json:"oid"`
+	// Oids are the tables to find links between.
+	Oids []string `json:"oids"`
 	// Target is the request to cancel.
 	Target int `json:"target"`
 }
@@ -208,6 +210,8 @@ func (q Request) query() (string, error) {
 		return detailsQuery(q.Kind, q.Oid)
 	case "keys":
 		return keysQuery(q.Oid), nil
+	case "links":
+		return linksQuery(q.Oids), nil
 	}
 	return "", errors.New("unknown request " + strconv.Quote(q.Op))
 }

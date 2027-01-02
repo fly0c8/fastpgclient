@@ -42,6 +42,42 @@ test("drops name the right object", () => {
   assert.match(sql.createTemplate({ ...node(schema, "function", ""), folder: true }), /AS \$\$\n/);
 });
 
+test("joins follow foreign keys, whatever order the tables were picked in", () => {
+  const schema = { parent: { folder: true, kind: "schema" }, kind: "schema", name: "shop", folder: false };
+  const t = (oid, name) => ({ parent: schema, kind: "table", oid, name, folder: false, kids: [] });
+  const [orders, items, products, addresses] = [t("1", "orders"), t("2", "order_items"), t("3", "Products"), t("4", "addresses")];
+  const links = [["10", "2", "1", "order_id", "id"], ["11", "2", "3", "product_id", "id"]];
+  assert.equal(sql.joinSql([orders, products, items], links, []),
+    'SELECT o.*, p.*, oi.*\nFROM shop.orders o\nJOIN shop.order_items oi ON oi.order_id = o.id\nJOIN shop."Products" p ON oi.product_id = p.id;\n');
+  // No key: nothing is guessed.
+  assert.equal(sql.joinSql([orders, addresses], [], []), "SELECT o.*, a.*\nFROM shop.orders o\nJOIN shop.addresses a ON <condition>;\n");
+  // A key of two columns is one condition, and a second key is only mentioned.
+  assert.equal(sql.joinSql([orders, addresses], [["5", "1", "4", "bill", "id"], ["5", "1", "4", "Zone", "zone"], ["6", "1", "4", "ship\nto", "id"]], []),
+    'SELECT o.*, a.*\nFROM shop.orders o\nJOIN shop.addresses a ON o.bill = a.id AND o."Zone" = a.zone\n    -- another foreign key: o."ship to" = a.id\n;\n');
+  // Aliases stay apart and off the reserved words.
+  assert.match(sql.joinSql([t("1", "a_s"), t("2", "orders"), t("3", "old"), t("4", "日本")], [], []), /^SELECT as2\.\*, o\.\*, o2\.\*, t\.\*\n/);
+});
+
+test("without foreign keys, joins match columns named after a primary key", () => {
+  const schema = { parent: { folder: true, kind: "schema" }, kind: "schema", name: "s", folder: false };
+  // Columns are "name type", with a * on those of the primary key.
+  const from = (tables) => {
+    const nodes = Object.keys(tables).map((name, i) => ({ parent: schema, kind: "table", oid: String(i), name, folder: false, kids: [] }));
+    const cols = Object.values(tables).flatMap((list, i) => list.map((c) => [String(i), ...c.replace("*", "").split(" "), String(c.includes("*"))]));
+    return sql.joinSql(nodes, [], cols).split("\n").filter((l) => l.startsWith("JOIN")).map((l) => l.replace(/;$/, "").split(" ON ")[1]);
+  };
+  assert.deepEqual(from({ orders: ["*id N", "customer_id N"], customers: ["*id N"] }), ["o.customer_id = c.id"]);
+  assert.deepEqual(from({ categories: ["*id N"], products: ["*id N", "categoryId N"] }), ['p."categoryId" = c.id']);
+  assert.deepEqual(from({ orders: ["*id N", "billing_address_id N"], addresses: ["*id N"] }), ["o.billing_address_id = a.id"]);
+  assert.deepEqual(from({ film: ["*film_id N"], inventory: ["*inventory_id N", "film_id N"] }), ["i.film_id = f.film_id"]);
+  assert.deepEqual(from({ orders: ["*id N"], products: ["*id N"], order_items: ["*order_id N", "*product_id N"] }), ["oi.order_id = o.id", "oi.product_id = p.id"]);
+  assert.deepEqual(from({ orders: ["*tenant_id N", "*id N"], items: ["*id N", "tenant_id N", "order_id N"] }), ["i.tenant_id = o.tenant_id AND i.order_id = o.id"]);
+  // Two ids, half a key, or types that don't compare are no match.
+  assert.deepEqual(from({ a: ["*id N"], b: ["*id N"] }), ["<condition>"]);
+  assert.deepEqual(from({ orders: ["*tenant_id N", "*id N"], items: ["*id N", "order_id N"] }), ["<condition>"]);
+  assert.deepEqual(from({ orders: ["*id N", "customer_id S"], customers: ["*id N"] }), ["<condition>"]);
+});
+
 test("csv quotes specials and keeps NULL apart from empty", () => {
   const t = { cols: [{ name: "id" }, { name: "a,b" }], rows: [["1", 'say "hi"\tnow'], [null, ""]] };
   assert.equal(sql.toCsv(t), 'id,"a,b"\r\n1,"say ""hi""\tnow"\r\n,""\r\n');

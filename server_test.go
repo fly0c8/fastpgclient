@@ -17,6 +17,13 @@ func TestOnlyDigitsReachSQLAsAnOid(t *testing.T) {
 	}
 }
 
+func TestOnlyDigitsReachTheLinksQuery(t *testing.T) {
+	if got := linksQuery([]string{"12", "3) OR (1=1"}); strings.Count(got, "IN (0,12,311)") != 3 {
+		t.Error(got)
+	}
+	linksQuery(nil)
+}
+
 func TestEveryKindDescribesItself(t *testing.T) {
 	for kind := range propertiesSQL {
 		if ddlSQL[kind] == "" {

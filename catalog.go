@@ -58,6 +58,26 @@ func detailsQuery(kind, id string) (string, error) {
 	return withOid(strings.Join([]string{props, ddlSQL[kind], stats, depends}, ";\n"), id), nil
 }
 
+// linksQuery lists the foreign keys between different tables among `ids`, as one row of (constraint,
+// from table, to table, from column, to column) for each column, in key order. A second result set
+// has their columns as (table, column, type category, whether in the primary key).
+func linksQuery(ids []string) string {
+	list := "0"
+	for _, id := range ids {
+		list += "," + digits(id)
+	}
+	return strings.ReplaceAll(`SELECT c.oid::text, c.conrelid::text, c.confrelid::text, a.attname::text, b.attname::text
+FROM pg_catalog.pg_constraint c CROSS JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY k(a, b, pos)
+JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.a
+JOIN pg_catalog.pg_attribute b ON b.attrelid = c.confrelid AND b.attnum = k.b
+WHERE c.contype = 'f' AND c.conrelid <> c.confrelid AND c.conrelid IN ({ids}) AND c.confrelid IN ({ids})
+ORDER BY c.conname, c.oid, k.pos;
+SELECT a.attrelid::text, a.attname::text, t.typcategory::text, coalesce(a.attnum = ANY (i.indkey), false)::text
+FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+LEFT JOIN pg_catalog.pg_index i ON i.indrelid = a.attrelid AND i.indisprimary
+WHERE a.attrelid IN ({ids}) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attrelid, a.attnum`, "{ids}", list)
+}
+
 // keysQuery lists a table's primary key columns in key order.
 func keysQuery(id string) string {
 	return withOid(`SELECT a.attname FROM pg_catalog.pg_index i CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(n, pos)
